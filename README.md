@@ -95,3 +95,5 @@ GPX ele ve mutlak KML yükseklikleri deniz seviyesine göre yorumlanır. H = h �
 EGM96 dosyası SHA-256 `c02a6eb70a7a78efebe5adf3ade626eb75390e170bb8b3f36136a2c28f5326a0`. Çevrimiçi harita © [OpenStreetMap katkıcıları](https://www.openstreetmap.org/copyright).
 
 
+#   m e b - a k u b - g p s  
+ 
