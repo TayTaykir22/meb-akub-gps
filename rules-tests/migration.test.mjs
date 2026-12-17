@@ -1,0 +1,26 @@
+// Run after KSP generates the migration, using Node 22.13 or newer.
+import {DatabaseSync} from 'node:sqlite'
+import {readFileSync} from 'node:fs'
+import assert from 'node:assert/strict'
+const db=new DatabaseSync(':memory:')
+const schema=n=>JSON.parse(readFileSync('app/schemas/tr.akub.field.FieldDb/'+n+'.json')).database.entities
+db.exec('PRAGMA foreign_keys=ON')
+for(const table of schema(1)){
+  for(const sql of [table.createSql,...(table.indices||[]).map(x=>x.createSql)])
+    db.exec(sql.replaceAll('$'+'{TABLE_NAME}',table.tableName))
+}
+db.exec("INSERT INTO Path VALUES('A','PENDING','s'); INSERT INTO Vertex VALUES('s',1,41,26,NULL,123); INSERT INTO Pin VALUES('Üs','BASE','not',1,41,26,42,123);")
+const code=readFileSync('app/build/generated/ksp/debug/kotlin/tr/akub/field/FieldDb_AutoMigration_1_2_Impl.kt','utf8')
+for(const match of code.matchAll(/connection\.execSQL\("([^"]+)"\)/g)) db.exec(match[1])
+for(const table of schema(2)){
+  const cols=db.prepare('PRAGMA table_info('+table.tableName+')').all().map(c=>c.name)
+  assert.deepEqual(cols,table.fields.map(f=>f.columnName))
+}
+assert.equal(db.prepare('SELECT name FROM Pin').get().name,'Üs')
+assert.equal(db.prepare('SELECT lat FROM Vertex').get().lat,41)
+db.exec("INSERT INTO Worksite VALUES('s','A-1','T','A',2,0,0,null,1,'ACTIVE',100,'i',41,26,null,123)")
+assert.throws(()=>db.exec("DELETE FROM Path WHERE uid='s'"))
+db.exec("INSERT INTO Pending VALUES('r','profile','profile','new'); DELETE FROM Pending WHERE room='r' AND key='profile' AND revision='old'")
+assert.equal(db.prepare('SELECT count(*) AS total FROM Pending').get().total,1)
+console.log('Migration, parent protection and queue revision checks passed')
+db.close()

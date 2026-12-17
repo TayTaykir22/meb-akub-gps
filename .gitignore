@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+.idea/
+**/build/
+local.properties
+*.log
+*.jks
+*.apk
+/MEB-AKUB-source.zip
+google-services.json
+node_modules/
+.firebase/
+*.keystore

@@ -1,0 +1,332 @@
+package tr.akub.field
+
+import android.app.Application
+import android.content.Intent
+import android.database.sqlite.SQLiteDatabase
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.compose.runtime.*
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import java.io.File
+import java.util.UUID
+import kotlin.math.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+
+data class Pack(val file: File, val center: Pos, val zoom: Int)
+
+class FieldModel(application: Application) : AndroidViewModel(application) {
+    val app = application as FieldApp
+    val gps = app.gps
+    private val dao = app.dao
+    private val scope = viewModelScope
+    private val policy = SharingStarted.WhileSubscribed(5000)
+    val reports = dao.reports().stateIn(scope, policy, emptyList())
+    val data = app.mission.changes.stateIn(scope, policy, Dataset())
+    val compass = orientation(app).stateIn(scope, policy, Compass())
+    var geoid by mutableStateOf<Geoid?>(null)
+    val weather = WeatherRepository(app.ops)
+    val sync = app.sync
+    val sites = app.ops.sites().stateIn(scope, policy, emptyList())
+    var tab by mutableIntStateOf(1)
+    var triageFilter by mutableStateOf<Triage?>(null)
+    var statusFilter by mutableStateOf<SiteState?>(null)
+    var siteEditor by mutableStateOf<Worksite?>(null)
+    var targetOwner by mutableStateOf<String?>(null)
+    var targetSite by mutableStateOf<String?>(null)
+
+    fun lock(pin: Pin, owner: String? = null, site: String? = null, center: Boolean = true) {
+        targetOwner = owner
+        targetSite = site
+        target = pin
+        tab = 1
+        if (center) focus = pin.point
+    }
+
+    fun editNew(point: Pos) {
+        val shape =
+            data.value.shapes.firstOrNull {
+                it.path.stage != null &&
+                    sectorPattern.matches(it.path.name) &&
+                    containsPoint(it.points, point)
+            }
+        if (shape == null) {
+            message("Nokta harf kodlu bir sektör içinde olmalı")
+            return
+        }
+        val prefix = shape.path.name + "-"
+        val used = sites.value.filter { it.sector == shape.path.uid }.map { it.code }.toSet()
+        val number = (1..99999).firstOrNull { prefix + it !in used } ?: return
+        siteEditor =
+            Worksite(
+                shape.path.uid,
+                prefix + number,
+                point,
+                sync.profile.value.name,
+                Triage.C,
+                2,
+                0,
+                0,
+                null,
+                0,
+                SiteState.PENDING,
+            )
+        pending = null
+    }
+
+    fun saveSite(site: Worksite, share: Boolean) = work {
+        val shape = data.value.shapes.find { it.path.uid == site.sector && it.path.stage != null }
+        if (
+            !site.valid() ||
+                shape == null ||
+                !containsPoint(shape.points, site.point) ||
+                !site.code.startsWith(shape.path.name + "-")
+        ) {
+            message("Sektör veya çalışma alanı bilgileri geçersiz")
+            return@work
+        }
+        if (sites.value.any { it.id != site.id && it.code == site.code }) {
+            message("Çalışma alanı kodu kullanımda")
+            return@work
+        }
+        app.ops.save(site)
+        if (
+            sync.room.value.isNotEmpty() &&
+                (share || app.ops.entry(sync.room.value, "site_" + site.id) != null)
+        )
+            sync.share(site, share)
+        siteEditor = null
+        focus = site.point
+        tab = 1
+        triageFilter = null
+        statusFilter = null
+    }
+
+    var target by mutableStateOf<Pin?>(null)
+    var pending by mutableStateOf<Pos?>(null)
+    var drawing by mutableStateOf(false)
+    var draft by mutableStateOf(listOf<Pos>())
+    var focus by mutableStateOf<Pos?>(null)
+    var busy by mutableStateOf(false)
+    var pack by
+        mutableStateOf(
+            app.prefs
+                .getString("pack", null)
+                ?.let {
+                    Pack(
+                        app.filesDir.resolve(it),
+                        Pos(
+                            app.prefs.getFloat("lat", 39f).toDouble(),
+                            app.prefs.getFloat("lon", 35f).toDouble(),
+                        ),
+                        app.prefs.getInt("z", 6),
+                    )
+                }
+                ?.takeIf { it.file.exists() }
+        )
+    var local by mutableStateOf(pack != null)
+
+    init {
+        scope.launch { geoid = withContext(Dispatchers.IO) { app.geoid } }
+    }
+
+    fun message(text: String) {
+        gps.error.value = text
+    }
+
+    fun work(action: suspend () -> Unit) {
+        scope.launch {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message("İşlem başarısız • Dosyayı, izinleri ve boş alanı kontrol edin")
+            }
+        }
+    }
+
+    fun save(pin: Pin) = work {
+        dao.add(pin)
+        focus = pin.point
+        pending = null
+        tab = 1
+    }
+
+    fun team(r: Report) = work {
+        dao.add(r)
+        message("Ekip konumu kaydedildi")
+        focus = r.point
+        tab = 1
+    }
+
+    fun sector(name: String) {
+        val points = draft
+        if (
+            !sectorPattern.matches(name) ||
+                data.value.shapes.any { it.path.stage != null && it.path.name == name }
+        ) {
+            message("Benzersiz bir sektör kodu girin • A–Z, AA–ZZZ")
+            return
+        }
+        if (!validSector(points)) {
+            message("Geçersiz alan • Çakışan veya kesişen kenarları kontrol edin")
+            return
+        }
+        work {
+            dao.importData(Dataset(shapes = listOf(Shape(Path(name, Stage.PENDING), points))))
+            drawing = false
+            draft = emptyList()
+        }
+    }
+
+    fun stage(p: Path) = work {
+        dao.update(p.copy(stage = Stage.entries[(p.stage!!.ordinal + 1) % 3]))
+    }
+
+    fun delete(p: Path) = work {
+        if (sites.value.any { it.sector == p.uid })
+            message("Önce bağlı çalışma alanlarını kontrol edin")
+        else if (gps.recording.value != p.uid) dao.remove(p)
+    }
+
+    fun delete(pin: Pin) = work {
+        if (sync.room.value.isNotEmpty() && app.ops.entry(sync.room.value, "pin_" + pin.id) != null)
+            sync.share(pin, false)
+        dao.remove(pin)
+        if (target == pin) target = null
+    }
+
+    fun track() {
+        val intent = Intent(app, TrackService::class.java)
+        runCatching {
+                if (gps.recording.value == null) app.startForegroundService(intent)
+                else app.stopService(intent)
+            }
+            .onFailure { message("İz kaydı için konum iznini kontrol edin") }
+    }
+
+    fun file(uri: Uri, operation: String) {
+        if (busy) return
+        busy = true
+        work {
+            try {
+                val result =
+                    withContext(Dispatchers.IO) {
+                        val cr = app.contentResolver
+                        when (operation) {
+                            "map" -> {
+                                val temp = File.createTempFile("tiles", ".tmp", app.filesDir)
+                                try {
+                                    requireNotNull(cr.openInputStream(uri)).use { input ->
+                                        temp.outputStream().use { input.copyTo(it) }
+                                    }
+                                    val next = inspectPack(temp)
+                                    require(temp.renameTo(next.file))
+                                    val old = pack
+                                    check(
+                                        app.prefs
+                                            .edit()
+                                            .putString("pack", next.file.name)
+                                            .putFloat("lat", next.center.lat.toFloat())
+                                            .putFloat("lon", next.center.lon.toFloat())
+                                            .putInt("z", next.zoom)
+                                            .commit()
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        pack = next
+                                        local = true
+                                        focus = next.center
+                                        tab = 1
+                                    }
+                                    old?.file?.delete()
+                                    "Çevrimdışı harita hazır"
+                                } finally {
+                                    temp.delete()
+                                }
+                            }
+                            "import" -> {
+                                val bytes =
+                                    requireNotNull(cr.openInputStream(uri)).use { input ->
+                                        val buf = java.io.ByteArrayOutputStream()
+                                        val b = ByteArray(16384)
+                                        while (true) {
+                                            val n = input.read(b)
+                                            if (n < 0) break
+                                            require(buf.size() + n <= 16 * 1024 * 1024)
+                                            buf.write(b, 0, n)
+                                        }
+                                        buf.toByteArray()
+                                    }
+                                val d = Gis.read(bytes.inputStream(), app.geoid)
+                                dao.importData(d)
+                                withContext(Dispatchers.Main) {
+                                    focus =
+                                        d.pins.firstOrNull()?.point
+                                            ?: d.shapes.first().points.first()
+                                    tab = 1
+                                }
+                                "${d.pins.size} nokta, ${d.sites.size} çalışma alanı, ${d.shapes.size} iz veya sektör eklendi"
+                            }
+                            else -> {
+                                val snapshot = app.mission.snapshot()
+                                requireNotNull(cr.openOutputStream(uri, "wt")).buffered().use {
+                                    Gis.write(snapshot, operation == "kml", it, app.geoid)
+                                }
+                                "Dışa aktarma tamamlandı"
+                            }
+                        }
+                    }
+                message(result)
+            } finally {
+                busy = false
+            }
+        }
+    }
+}
+
+fun inspectPack(file: File): Pack =
+    SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+        val mb =
+            db.rawQuery("SELECT * FROM tiles LIMIT 0", null).use {
+                it.getColumnIndex("tile_data") >= 0
+            }
+        val q =
+            if (mb) "SELECT tile_data,zoom_level,tile_column,tile_row FROM tiles LIMIT 1"
+            else "SELECT tile,key,provider FROM tiles LIMIT 1"
+        db.rawQuery(q, null).use { c ->
+            require(c.moveToFirst())
+            val bytes = c.getBlob(0)
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            require(opts.outWidth in 1..2048 && opts.outHeight == opts.outWidth)
+            val z: Int
+            val x: Int
+            val y: Int
+            if (mb) {
+                z = c.getInt(1)
+                x = c.getInt(2)
+                y = (1 shl z) - 1 - c.getInt(3)
+            } else {
+                val key = c.getLong(1)
+                z = (22 downTo 0).first { (it.toLong() shl (2 * it)) <= key }
+                x = ((key shr z) - (z.toLong() shl z)).toInt()
+                y = (key % (1 shl z)).toInt()
+            }
+            require(z in 0..22 && x in 0 until (1 shl z) && y in 0 until (1 shl z))
+            val size = (1 shl z).toDouble()
+            val pos =
+                Pos(
+                    Math.toDegrees(atan(sinh(PI * (1 - 2 * (y + 0.5) / size)))),
+                    360 * (x + 0.5) / size - 180,
+                )
+            Pack(
+                file.resolveSibling(
+                    UUID.randomUUID().toString() + if (mb) ".mbtiles" else ".sqlite"
+                ),
+                pos,
+                z,
+            )
+        }
+    }

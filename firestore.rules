@@ -1,0 +1,52 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function root(r) { return /databases/$(database)/documents/rooms/$(r); }
+    function active(r) {
+      return signed() && get(root(r)).data.expires > request.time;
+    }
+    function member(r) {
+      return active(r) && exists(/databases/$(database)/documents/rooms/$(r)/members/$(request.auth.uid));
+    }
+    match /rooms/{room} {
+      allow list: if false;
+      // SHA-256 of the invite is a bearer capability. Never publish room paths.
+      allow get: if signed() && room.matches('^[0-9a-f]{64}$');
+      allow create: if signed() && room.matches('^[0-9a-f]{64}$')
+        && request.resource.data.keys().hasOnly(['owner','expires'])
+        && request.resource.data.owner == uid()
+        && request.resource.data.expires is timestamp
+        && request.resource.data.expires > request.time
+        && request.resource.data.expires <= request.time + duration.value(73,'h');
+      match /members/{user} {
+        allow create, update: if signed() && user == uid()
+          && getAfter(root(room)).data.expires > request.time
+          && request.resource.data.keys().hasOnly(['uid']) && request.resource.data.uid == uid();
+        allow delete: if signed() && user == uid();
+        allow read: if member(room);
+      }
+      match /entries/{id} {
+        function ownPath() {
+          return signed() && id.matches('^'+uid()+'_(live|profile|chat_[a-f0-9-]{36}|pin_[0-9]{1,19}|site_[a-f0-9-]{36})$');
+        }
+        function valid() {
+          let d = request.resource.data;
+          return member(room) && ownPath()
+            && d.keys().hasOnly(['owner','kind','body','time','updated','expires'])
+            && d.owner == uid() && d.kind in ['profile','live','chat','pin','site']
+            && id.matches('^'+uid()+'_'+d.kind+'(_[0-9a-f-]+)?$')
+            && d.body is string && d.body.size() > 0 && d.body.size() <= 20000
+            && d.time is int && d.time > 0 && d.time <= request.time.toMillis() + 300000
+            && (d.kind != 'live' || (d.time >= request.time.toMillis()-30000 && d.time <= request.time.toMillis()+5000))
+            && d.updated == request.time && d.expires == get(root(room)).data.expires;
+        }
+        allow get, list: if member(room);
+        allow create: if valid();
+        allow update: if valid() && resource.data.owner == uid() && resource.data.kind == request.resource.data.kind;
+        allow delete: if ownPath() && (resource == null || resource.data.owner == uid());
+      }
+    }
+  }
+}
