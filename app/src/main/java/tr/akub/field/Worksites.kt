@@ -86,9 +86,12 @@ fun ShareControl(shared: Boolean, onChange: (Boolean) -> Unit) {
 @Composable
 fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String, shared: Boolean) {
     val choices =
-        remember(site, data.shapes) {
+        remember(site, data.shapes, room) {
             data.shapes.filter {
                 it.path.stage != null &&
+                    it.path.roomId == room.ifBlank { null } &&
+                    (vm.sites.value.none { existing -> existing.id == site.id } ||
+                        it.path.uid == site.sector) &&
                     sectorPattern.matches(it.path.name) &&
                     containsPoint(it.points, site.point)
             }
@@ -186,7 +189,8 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String, shar
                 Title("INSARAG işaret önizlemesi")
                 if (triage == null) Label("Önizleme ve kayıt için triyaj seçin", Amber)
                 else Stamp(draft)
-                if (room.isNotEmpty()) ShareControl(share) { share = it }
+                if (shared) Label("Ekiple paylaşılıyor")
+                else if (room.isNotEmpty()) ShareControl(share) { share = it }
                 if (!sitePattern.matches(suffix)) Label("Alan numarası geçersiz", Red)
                 if (team.isBlank()) Label("Ekip kodu gerekli", Amber)
                 Actions {
@@ -198,7 +202,7 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String, shar
                             dead.isNotEmpty() &&
                             (height.isBlank() || h != null),
                     ) {
-                        vm.saveSite(draft, share)
+                        vm.saveSite(draft, shared || share)
                     }
                     Alt("İptal", close)
                 }

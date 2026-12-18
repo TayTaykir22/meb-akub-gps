@@ -50,7 +50,27 @@ fun decode(row: Entry): DisplayEntry? =
                         p.message!!.length in 1..500 &&
                             (p.attached == null || p.attached.validPosition())
                     )
-                "site" -> require(p.site!!.valid())
+                "site" ->
+                    require(
+                        p.sector == null &&
+                            p.site!!.valid() &&
+                            row.key ==
+                                (if (row.owner == "self") "" else row.owner + "_") +
+                                    "site_" +
+                                    p.site.id
+                    )
+                "sector" ->
+                    require(
+                        p.site == null &&
+                            p.sector!!.path.stage in Stage.entries &&
+                            p.sector.path.name.matches(sectorPattern) &&
+                            p.sector.path.roomId == row.room &&
+                            validSector(p.sector.points) &&
+                            row.key ==
+                                (if (row.owner == "self") "" else row.owner + "_") +
+                                    "sector_" +
+                                    p.sector.path.uid
+                    )
                 "pin" ->
                     require(
                         p.pin!!.point.validPosition() &&
@@ -103,6 +123,30 @@ class TeamSyncRepository(private val app: FieldApp) {
     }
     private val current = MutableStateFlow(prefs.getString("room", "").orEmpty())
     val room = current.asStateFlow()
+    val operation =
+        current.flatMapLatest { dao.watch(it) }.stateIn(scope, SharingStarted.Eagerly, null)
+    val identity = MutableStateFlow<String?>(null)
+    private val removed = MutableSharedFlow<Set<String>>()
+    val deletedSites = removed.asSharedFlow()
+
+    private fun userId() = if (configured) auth.currentUser?.uid else null
+
+    suspend fun erase(request: DrillRemoval) {
+        val result =
+            mutex.withLock {
+                if (current.value != request.room) return
+                try {
+                    app.db.eraseDrill(request, userId())
+                } catch (e: IllegalArgumentException) {
+                    app.gps.error.value =
+                        "Silme yetkisi veya bağlı kayıtlar değişti • Listeyi kontrol edin"
+                    return
+                }
+            }
+        schedule()
+        removed.emit(result)
+    }
+
     val code = MutableStateFlow(prefs.getString("code", "").orEmpty())
     val profile =
         MutableStateFlow(
@@ -147,6 +191,7 @@ class TeamSyncRepository(private val app: FieldApp) {
             }
         }
         if (!configured) return
+        auth.addAuthStateListener { identity.value = it.currentUser?.uid }
         scope.launch {
             val old = prefs.getString("broadcastRoom", null)
             if (!old.isNullOrBlank() && !sharing.value) revoke(old)
@@ -208,10 +253,36 @@ class TeamSyncRepository(private val app: FieldApp) {
                                     app.db.withTransaction {
                                         if (current.value == id) {
                                             val previous = dao.remote(id).associateBy { it.key }
-                                            val keep = rows.mapTo(mutableSetOf()) { it.key }
+                                            val outbox = dao.pending().filter { it.room == id }
+                                            val present =
+                                                snapshot.documents.mapTo(mutableSetOf()) { it.id }
+                                            // A drill owner may have removed one of our published
+                                            // records.
+                                            // Keep private originals and any edits still in the
+                                            // outbox.
+                                            if (
+                                                uid != null &&
+                                                    dao.operation(id)?.mode == OperationMode.DRILL
+                                            ) {
+                                                dao.records(id)
+                                                    .filter { row ->
+                                                        row.owner == "self" &&
+                                                            uid + "_" + row.key !in present &&
+                                                            outbox.none { it.key == row.key }
+                                                    }
+                                                    .forEach { dao.remove(id, it.key) }
+                                            }
+                                            val pendingDeletes =
+                                                outbox
+                                                    .filter { it.kind == "eraseRemote" }
+                                                    .map { it.key }
+                                                    .toSet()
+                                            val keep =
+                                                rows.mapTo(mutableSetOf()) { it.key } -
+                                                    pendingDeletes
                                             (previous.keys - keep).forEach { dao.remove(id, it) }
                                             rows
-                                                .filter { previous[it.key] != it }
+                                                .filter { it.key in keep && previous[it.key] != it }
                                                 .forEach { dao.put(it) }
                                         }
                                     }
@@ -241,7 +312,13 @@ class TeamSyncRepository(private val app: FieldApp) {
         }
     }
 
-    suspend fun enter(raw: String, create: Boolean, name: String, role: String) {
+    suspend fun enter(
+        raw: String,
+        create: Boolean,
+        name: String,
+        role: String,
+        mode: OperationMode? = null,
+    ) {
         val codeValue = raw.trim().uppercase(java.util.Locale.ROOT)
         val id = roomKey(codeValue)
         require(name.isNotBlank() && role in roles && current.value.isEmpty())
@@ -249,7 +326,9 @@ class TeamSyncRepository(private val app: FieldApp) {
             app.gps.error.value = "Önce çevrimiçi olarak önceki ayrılma işlemini tamamlayın"
             return
         }
-        val op = Operation(id, codeValue, create, System.currentTimeMillis() + ROOM_LIFE)
+        require(create == (mode != null))
+        val op =
+            Operation(id, codeValue, create, System.currentTimeMillis() + ROOM_LIFE, mode = mode)
         dao.operation(op)
         prefs.edit().putString("room", id).putString("code", codeValue).apply()
         code.value = codeValue
@@ -285,7 +364,46 @@ class TeamSyncRepository(private val app: FieldApp) {
         send("pin_${pin.id}", "pin", Packet(profile.value, pin = pin), !enable)
 
     suspend fun share(site: Worksite, enable: Boolean) =
-        send("site_${site.id}", "site", Packet(profile.value, site = site), !enable)
+        publish(site.sector, "site_" + site.id, "site", Packet(profile.value, site = site), enable)
+
+    suspend fun share(shape: Shape, enable: Boolean) =
+        publish(
+            shape.path.uid,
+            "sector_" + shape.path.uid,
+            "sector",
+            Packet(profile.value, sector = shape),
+            enable,
+        )
+
+    private suspend fun publish(
+        sector: String,
+        key: String,
+        kind: String,
+        packet: Packet,
+        enable: Boolean,
+    ) {
+        val id = current.value
+        val accepted =
+            app.db.withTransaction {
+                val op = dao.operation(id) ?: return@withTransaction false
+                if (
+                    id.isEmpty() ||
+                        dao.sector(sector)?.roomId != id ||
+                        op.expires <= System.currentTimeMillis()
+                )
+                    return@withTransaction false
+                if (!enable && !op.permitsDeletion(id, userId())) return@withTransaction false
+                if (packet.site != null && dao.site(packet.site.id) != packet.site)
+                    return@withTransaction false
+                val row =
+                    Entry(id, key, "self", kind, json.toJson(packet), System.currentTimeMillis())
+                if (enable && decode(row) == null) return@withTransaction false
+                dao.stage(row, !enable)
+                true
+            }
+        if (accepted) schedule()
+        else app.gps.error.value = "Paylaşım değişmedi • Oda, yetki ve kayıt boyutunu kontrol edin"
+    }
 
     private suspend fun send(key: String, kind: String, packet: Packet, delete: Boolean = false) {
         val id = current.value
@@ -317,15 +435,30 @@ class TeamSyncRepository(private val app: FieldApp) {
         schedule()
     }
 
-    suspend fun leave() {
-        val id = current.value
-        if (id.isBlank()) return
-        sharing.value = false
-        app.stopService(Intent(app, LocationSharingService::class.java))
-        current.value = ""
-        code.value = ""
-        prefs.edit().remove("room").remove("code").remove("broadcastRoom").apply()
+    suspend fun leave() =
         mutex.withLock {
+            val id = current.value
+            if (id.isBlank()) return
+            if (
+                configured &&
+                    dao.operation(id)?.joined == true &&
+                    (dao.operation(id)?.expires ?: 0) > System.currentTimeMillis() &&
+                    dao.pending().any {
+                        it.room == id &&
+                            (it.kind.startsWith("erase") ||
+                                it.kind in listOf("site", "sector") ||
+                                (it.kind == "delete" &&
+                                    (it.key.startsWith("site_") || it.key.startsWith("sector_"))))
+                    }
+            ) {
+                app.gps.error.value = "Sektör ve çalışma alanı işlemlerinin eşitlenmesini bekleyin"
+                return
+            }
+            sharing.value = false
+            app.stopService(Intent(app, LocationSharingService::class.java))
+            current.value = ""
+            code.value = ""
+            prefs.edit().remove("room").remove("code").remove("broadcastRoom").apply()
             app.db.withTransaction {
                 val op = dao.operation(id)
                 dao.cancelPending(id)
@@ -336,9 +469,8 @@ class TeamSyncRepository(private val app: FieldApp) {
                     dao.enqueue(Pending(id, "leave", "leave"))
                 } else dao.forget(id)
             }
+            schedule()
         }
-        schedule()
-    }
 
     private fun schedule() {
         if (!configured) return
@@ -362,32 +494,46 @@ class TeamSyncRepository(private val app: FieldApp) {
 
     private suspend fun join(op: Operation, uid: String): Operation {
         val ref = roomRef(op.room)
-        val expiry =
+        val confirmed =
             store
                 .runTransaction { tx ->
                     val snap = tx.get(ref)
                     val exp =
                         if (!snap.exists()) {
-                            require(op.creator)
+                            require(op.creator && !op.joined && op.mode != null)
                             tx.set(
                                 ref,
                                 mapOf(
                                     "owner" to uid,
+                                    "mode" to op.mode.name,
                                     "expires" to
                                         com.google.firebase.Timestamp(java.util.Date(op.expires)),
                                 ),
                             )
                             op.expires
                         } else {
-                            if (op.creator) require(snap.getString("owner") == uid)
+                            if (op.creator)
+                                require(
+                                    snap.getString("owner") == uid &&
+                                        snap.getString("mode") == op.mode?.name
+                                )
                             requireNotNull(snap.getTimestamp("expires")).toDate().time
                         }
                     require(exp > System.currentTimeMillis())
                     tx.set(ref.collection("members").document(uid), mapOf("uid" to uid))
-                    exp
+                    op.copy(
+                        joined = true,
+                        expires = exp,
+                        ownerUid =
+                            if (snap.exists()) requireNotNull(snap.getString("owner")) else uid,
+                        mode =
+                            if (snap.exists())
+                                snap.getString("mode")?.let { OperationMode.valueOf(it) }
+                            else op.mode,
+                    )
                 }
                 .await()
-        return op.copy(joined = true, expires = expiry).also { dao.operation(it) }
+        return confirmed.also { dao.operation(it) }
     }
 
     private fun document(id: String, uid: String, key: String) =
@@ -437,15 +583,38 @@ class TeamSyncRepository(private val app: FieldApp) {
                             continue
                         }
                         if (!op.joined) continue
+                        val protected =
+                            p.kind == "erase" ||
+                                p.kind == "eraseRemote" ||
+                                (p.kind == "delete" &&
+                                    (p.key.startsWith("site_") || p.key.startsWith("sector_")))
+                        if (protected && !op.permitsDeletion(p.room, uid)) {
+                            if (p.kind == "delete") {
+                                dao.ack(p.room, p.key, p.revision)
+                                continue
+                            }
+                            notice.value = "Silme bekliyor • Oda sahibinin oturumu gerekli"
+                            return@withTimeout false
+                        }
                         val row = dao.entry(p.room, p.key)
-                        val ref = document(p.room, uid, p.key)
+                        val ref =
+                            if (p.kind == "eraseRemote")
+                                roomRef(p.room).collection("entries").document(p.key)
+                            else document(p.room, uid, p.key)
                         if (p.kind == "leave") {
                             roomRef(p.room).collection("members").document(uid).delete().await()
                             dao.forget(p.room)
-                        } else if (p.kind == "delete") {
+                        } else if (protected || p.kind == "delete") {
                             ref.delete().await()
                         } else if (row != null) {
-                            ref.set(fields(uid, p.kind, row.body, row.time, op.expires)).await()
+                            val data =
+                                fields(uid, p.kind, row.body, row.time, op.expires)
+                                    .toMutableMap<String, Any?>()
+                            if (
+                                p.kind in listOf("site", "sector") && op.mode != OperationMode.DRILL
+                            )
+                                data["expires"] = null
+                            ref.set(data).await()
                         }
                         dao.ack(p.room, p.key, p.revision)
                     }

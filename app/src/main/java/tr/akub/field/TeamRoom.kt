@@ -58,6 +58,7 @@ fun TeamRoom(
     val repo = vm.sync
     val c = LocalContext.current
     val room by repo.room.collectAsStateWithLifecycle()
+    var selectedMode by rememberSaveable(room) { mutableStateOf<OperationMode?>(null) }
     val code by repo.code.collectAsStateWithLifecycle()
     val profile by repo.profile.collectAsStateWithLifecycle()
     val sharing by repo.sharing.collectAsStateWithLifecycle()
@@ -154,8 +155,23 @@ fun TeamRoom(
                                 Label(
                                     "Oda kodunu yalnızca yetkili kişilerle paylaşın. Kod, odaya erişim sağlar. Oda süresi 72 saattir."
                                 )
-                                Btn("Yeni oda oluştur", name.isNotBlank()) {
-                                    vm.work { repo.enter(generateCode(), true, name.trim(), role) }
+                                Label("Operasyon türünü seçin • Sonradan değiştirilemez")
+                                Choice("Tatbikat", selectedMode == OperationMode.DRILL) {
+                                    selectedMode = OperationMode.DRILL
+                                }
+                                Choice("Gerçek Operasyon", selectedMode == OperationMode.REAL) {
+                                    selectedMode = OperationMode.REAL
+                                }
+                                Btn("Yeni oda oluştur", name.isNotBlank() && selectedMode != null) {
+                                    vm.work {
+                                        repo.enter(
+                                            generateCode(),
+                                            true,
+                                            name.trim(),
+                                            role,
+                                            selectedMode,
+                                        )
+                                    }
                                 }
                                 HorizontalDivider()
                                 Field("Operasyon kodu", invite) {
@@ -176,6 +192,7 @@ fun TeamRoom(
                     else {
                         item {
                             Block {
+                                ModeBadge(repo, room)
                                 Title(code)
                                 Actions {
                                     Alt("QR kod") { showQr = true }

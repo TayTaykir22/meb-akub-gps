@@ -8,6 +8,7 @@ import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.withTransaction
 import java.io.File
 import java.util.UUID
 import kotlin.math.*
@@ -48,6 +49,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         val shape =
             data.value.shapes.firstOrNull {
                 it.path.stage != null &&
+                    it.path.roomId == sync.room.value.ifBlank { null } &&
                     sectorPattern.matches(it.path.name) &&
                     containsPoint(it.points, point)
             }
@@ -86,11 +88,18 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
             message("Sektör veya çalışma alanı bilgileri geçersiz")
             return@work
         }
-        if (sites.value.any { it.id != site.id && it.code == site.code }) {
+        if (
+            sites.value.any { it.sector == site.sector && it.id != site.id && it.code == site.code }
+        ) {
             message("Çalışma alanı kodu kullanımda")
             return@work
         }
-        app.ops.save(site)
+        app.db.withTransaction {
+            val original = app.ops.site(site.id)
+            require(original == null || original.sector == site.sector)
+            require(app.ops.sector(site.sector)?.roomId == sync.room.value.ifBlank { null })
+            app.ops.save(site)
+        }
         if (
             sync.room.value.isNotEmpty() &&
                 (share || app.ops.entry(sync.room.value, "site_" + site.id) != null)
@@ -127,7 +136,19 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         )
     var local by mutableStateOf(pack != null)
 
+    fun clearSiteLock() {
+        target = null
+        targetSite = null
+        targetOwner = null
+    }
+
     init {
+        scope.launch {
+            sync.deletedSites.collect { ids ->
+                if (targetSite in ids) clearSiteLock()
+                if (siteEditor?.id in ids) siteEditor = null
+            }
+        }
         scope.launch { geoid = withContext(Dispatchers.IO) { app.geoid } }
     }
 
@@ -165,7 +186,11 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         val points = draft
         if (
             !sectorPattern.matches(name) ||
-                data.value.shapes.any { it.path.stage != null && it.path.name == name }
+                data.value.shapes.any {
+                    it.path.stage != null &&
+                        it.path.roomId == sync.room.value.ifBlank { null } &&
+                        it.path.name == name
+                }
         ) {
             message("Benzersiz bir sektör kodu girin • A–Z, AA–ZZZ")
             return
@@ -175,20 +200,39 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
             return
         }
         work {
-            dao.importData(Dataset(shapes = listOf(Shape(Path(name, Stage.PENDING), points))))
+            dao.importData(
+                Dataset(
+                    shapes =
+                        listOf(
+                            Shape(
+                                Path(
+                                    name,
+                                    Stage.PENDING,
+                                    roomId = sync.room.value.ifBlank { null },
+                                ),
+                                points,
+                            )
+                        )
+                )
+            )
             drawing = false
             draft = emptyList()
         }
     }
 
     fun stage(p: Path) = work {
-        dao.update(p.copy(stage = Stage.entries[(p.stage!!.ordinal + 1) % 3]))
+        val next = p.copy(stage = Stage.entries[(p.stage!!.ordinal + 1) % 3])
+        require(p.roomId == sync.room.value.ifBlank { null })
+        dao.update(next)
+        if (p.roomId != null && app.ops.entry(p.roomId, "sector_" + p.uid) != null) {
+            data.value.shapes
+                .find { it.path.uid == p.uid }
+                ?.let { sync.share(it.copy(path = next), true) }
+        }
     }
 
     fun delete(p: Path) = work {
-        if (sites.value.any { it.sector == p.uid })
-            message("Önce bağlı çalışma alanlarını kontrol edin")
-        else if (gps.recording.value != p.uid) dao.remove(p)
+        if (p.stage == null && gps.recording.value != p.uid) dao.removeTrack(p.uid)
     }
 
     fun delete(pin: Pin) = work {

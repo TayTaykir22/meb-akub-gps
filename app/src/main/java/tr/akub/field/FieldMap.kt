@@ -154,7 +154,9 @@ fun FieldMap(
                     }
                 )
         }
-        data.shapes.forEach {
+        val shapes =
+            data.shapes + shared.filter { it.row.kind == "sector" }.mapNotNull { it.packet.sector }
+        shapes.forEach {
             line(
                 it.points,
                 it.path.stage?.color?.toInt() ?: 0xff00b6f5.toInt(),
@@ -221,7 +223,7 @@ fun FieldMap(
                 dim = it.id in staleSms,
             )
         }
-        data.shapes
+        shapes
             .filter { it.path.stage != null && it.points.isNotEmpty() }
             .forEach { s ->
                 mark(s.points.first(), s.path.name.take(12), s.path.stage!!.color.toInt(), null)

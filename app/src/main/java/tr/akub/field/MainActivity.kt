@@ -217,6 +217,10 @@ fun Console(vm: FieldModel) {
         remember(sites, shared) {
             sites + shared.filter { it.row.kind == "site" }.mapNotNull { it.packet.site }
         }
+    LaunchedEffect(vm.targetSite, allSites) {
+        val selected = vm.targetSite
+        if (selected != null && allSites.none { it.id == selected }) vm.clearSiteLock()
+    }
     val names = listOf("Harita", "Sektörler", "Ekip", "Hava Durumu")
     val tabs = listOf(1, 2, 3, 5)
     BackHandler(vm.tab != 1 || vm.target != null) {
@@ -245,6 +249,7 @@ fun Console(vm: FieldModel) {
         },
     ) { inset ->
         Column(Modifier.padding(inset).fillMaxSize()) {
+            if (room.isNotBlank()) ModeBadge(vm.sync, room)
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -324,7 +329,7 @@ fun Console(vm: FieldModel) {
                 when (vm.tab) {
                     0 -> Dashboard(vm, f, sensors, heading)
                     1 -> FieldMap(vm, data, members, f, allSites, crew, shared, now)
-                    2 -> Records(vm, data, tracking, sites, room, entries)
+                    2 -> Records(vm, data, tracking, sites, room, entries, now)
                     3 -> TeamRoom(vm, reports, f, entries, crew, now)
                     5 -> WeatherScreen(vm, f)
                     else -> Files(vm)
@@ -478,4 +483,24 @@ fun Metrics(a: String, x: String?, b: String, y: String?) {
             }
         }
     }
+}
+
+@Composable
+fun ModeBadge(repo: TeamSyncRepository, room: String) {
+    val current by repo.operation.collectAsStateWithLifecycle()
+    val op = current?.takeIf { it.room == room }
+    val (text, color) =
+        when (op?.mode) {
+            OperationMode.DRILL -> "TATBİKAT MODU" to Color(0xffffbf32)
+            OperationMode.REAL -> "GERÇEK OPERASYON" to Color(0xffff5264)
+            null -> "MOD DOĞRULANMADI • SİLME KAPALI" to Dim
+        }
+    Text(
+        text + if (op?.joined == false && op.mode != null) " • Onay bekliyor" else "",
+        modifier =
+            Modifier.fillMaxWidth().background(color).padding(horizontal = 12.dp, vertical = 3.dp),
+        color = Color.Black,
+        fontWeight = FontWeight.Bold,
+        fontSize = 13.sp,
+    )
 }

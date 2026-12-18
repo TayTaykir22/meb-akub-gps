@@ -11,6 +11,20 @@ class CoordinationTest {
     private val profile = Profile("MEB-1", "Lider", "Hazır", 70)
 
     @Test
+    fun onlyVerifiedDrillOwnerCanDelete() {
+        val op = Operation("r", "AKUB-1234", false, 100, true, OperationMode.DRILL, "uid")
+        assertTrue(op.permitsDeletion("r", "uid", 99))
+        assertFalse(op.permitsDeletion("r", "uid", 100))
+        assertFalse(op.permitsDeletion("other", "uid", 99))
+        assertFalse(op.permitsDeletion(null, "uid", 99))
+        assertFalse(op.permitsDeletion("r", null, 99))
+        assertFalse(op.copy(creator = true).permitsDeletion("r", profile.role, 99))
+        assertFalse(op.copy(joined = false).permitsDeletion("r", "uid", 99))
+        assertFalse(op.copy(mode = null).permitsDeletion("r", "uid", 99))
+        assertFalse(op.copy(mode = OperationMode.REAL).permitsDeletion("r", "uid", 99))
+    }
+
+    @Test
     fun concaveSector() {
         val polygon =
             listOf(Pos(0.0, 0.0), Pos(0.0, 2.0), Pos(2.0, 2.0), Pos(1.0, 1.0), Pos(2.0, 0.0))

@@ -1,4 +1,14 @@
-# MEB AKUB 2.0 • Oda kurulumu ve veri sözleşmesi
+# MEB AKUB 2.1 • Oda kurulumu ve veri sözleşmesi
+
+## Tatbikat ve gerçek operasyon
+
+Yeni oda oluştururken Tatbikat (DRILL) veya Gerçek Operasyon (REAL) seçimi zorunludur. Oda oluşturulduktan sonra sahip ve tür değiştirilemez. Profilde Lider seçmek silme yetkisi vermez. Yeni kuralları istemcilerle birlikte devreye alın. Eski sürümler yeni oda açamaz ve korumalı kayıtları eski zaman damgası biçimiyle gönderemez.
+
+- Sadece etkin DRILL odasının doğrulanmış sahibi sektör ve çalışma alanı silebilir. İlk başarılı sunucu doğrulamasından sonra aynı Firebase oturumu ile çevrimdışı silme mümkündür. Uygulamayı kaldırmak veya verilerini temizlemek anonim kimliği kaybettirebilir.
+- Sektörler oluşturulurken etkin odaya bağlanır. Room 2 → 3 geçişi üç boş bırakılabilir sütun ekler. Önceki kayıtlar, içe aktarılan sektörler ve oda dışında çizilen alanlar bir odaya otomatik atanmaz. Eski odalarda tür yoksa silme kapalıdır.
+- Bağlı kayıt listesi onay sırasında yeniden kontrol edilir. Alt kayıtlar, ardından sektör ve eşitleme kuyruğu tek Room işlemiyle güncellenir. Bulut işlemleri ayrı ayrı tekrar denenir. Ağ bağlantısını 72 saatlik süre dolmadan geri getirin. Süresi dolan odada eşitleme yapılamaz. Silme eşitlenene kadar odadan ayrılmayın.
+- Paylaşılan kayıtların silinmesi diğer üyelerin cihazlarındaki özel asılları silmez. Yeni veya eşitlenmemiş kayıtlar için cihazları tekrar kontrol edin. Paylaşım sırasında sektör ve çalışma alanı ayrı ayrı seçilir. Sunucu, JSON içindeki bağlantıları denetlemez.
+- Gerçek operasyon ve türü bilinmeyen odalarda yeni sektör ve çalışma alanlarının expires alanı null olur. Önceden kaydedilmiş zaman damgalarını ve mevcut TTL politikalarını ayrıca denetleyin. İstemci kuralları yetkili yönetici işlemlerini engellemez.
 
 ## Devreye alma
 
@@ -13,24 +23,28 @@
 
 Oda anahtarı, büyük harfe dönüştürülmüş davet kodunun UTF-8 baytlarının SHA-256 özetidir. Yeni davetlerde AKUB- önekinden sonra güvenli rastgele üretilen 12 karakter kullanılır. Dört haneli eski biçim girişte kabul edilir. Kısa kodlar kolay tahmin edilebilir. Kodu veya özetini bilen, oturum açmış bir istemci kendi üyeliğini oluşturabilir. Bu nedenle kodu ve oda yolunu gizli tutun. Ekran görüntüsü, QR veya pano paylaşımı erişim verebilir.
 
-[Firestore kuralları](https://firebase.google.com/docs/firestore/security/rules-conditions) oda listesini kapatır, yalnızca kendi üyelik belgesine yazmayı ve etkin oda üyelerinin içerik okumasını sağlar. İçerik, yazan UID ile sınırlıdır. Profildeki Lider ve benzeri roller kullanıcının beyanıdır. Yönetici kimliği, resmî görev yetkisi veya kurtarma yeterliliği doğrulanmaz. Üye tarafından gönderilen bilgileri komuta kanalıyla doğrulayın. Gövde JSON biçiminde metindir. Kurallar zarfı ve boyutu denetler, istemci alanların geçerliliğini ayrıca denetler. Uçtan uca şifreleme yoktur.
+[Firestore kuralları](https://firebase.google.com/docs/firestore/security/rules-conditions) oda listesini kapatır, yalnızca kendi üyelik belgesine yazmayı ve etkin oda üyelerinin içerik okumasını sağlar. Kayıt oluşturma ve güncelleme yazan UID ile sınırlıdır. Tatbikat odası sahibi diğer üyelerin paylaştığı sektör ve çalışma alanlarını da silebilir. Profildeki Lider ve benzeri roller kullanıcının beyanıdır. Yönetici kimliği, resmî görev yetkisi veya kurtarma yeterliliği doğrulanmaz. Üye tarafından gönderilen bilgileri komuta kanalıyla doğrulayın. Gövde JSON biçiminde metindir. Kurallar zarfı ve boyutu denetler, istemci alanların geçerliliğini ayrıca denetler. Uçtan uca şifreleme yoktur.
 
 ## Firestore şeması
 
 | Yol | Alanlar ve anlamları |
 | --- | --- |
-| `rooms/{sha256}` | `owner` oluşturucu UID, `expires` Firestore Timestamp. Süre istemcide oluşturma anından itibaren 72 saat. Oda üst belgesi değiştirilemez. |
+| `rooms/{sha256}` | `owner` oluşturucu UID, `mode` DRILL veya REAL, `expires` Firestore Timestamp. Süre istemcide oluşturma anından itibaren 72 saat. Oda üst belgesi değiştirilemez. |
 | `rooms/{sha256}/members/{uid}` | `uid` üyenin Firebase Auth kimliği. Kullanıcı kendi üyeliğini ekleyebilir ve kaldırabilir. |
-| `rooms/{sha256}/entries/{uid}_{key}` | `owner`, `kind`, `body`, `time` (Unix ms), `updated` (sunucu zamanı), `expires` (oda süresi). En fazla 20.000 karakter. |
+| `rooms/{sha256}/entries/{uid}_{key}` | `owner`, `kind`, `body`, `time` (Unix ms), `updated` (sunucu zamanı), `expires` (korumalı sektör ve çalışma alanlarında null, diğerlerinde oda bitiş zamanı). En fazla 20.000 karakter. |
 
-`key` değerleri `profile`, `live`, `chat_UUID`, `pin_sayı` ve `site_UUID` biçimindedir. `body`, Coordination.kt içindeki Packet nesnesidir. Profilde ad, rol, durum ve pil yüzdesi bulunur. Canlı iletide `location.point` içindeki `lat`, `lon`, `h` (WGS84 metre), `time` ile `bearing` (hareket yönü), `accuracy` ve `battery` bulunur. Bilinmeyen ölçümler boş bırakılır. Sohbet konumu yalnızca kullanıcı ilgili kutuyu işaretlediğinde eklenir. Paylaşılan çalışma alanı kodu, nokta ve değerlendirme bilgileri gönderilir. Ana sektör poligonu için GPX/KML aktarımı kullanılır.
+`key` değerleri `profile`, `live`, `chat_UUID`, `pin_sayı`, `sector_UUID` ve `site_UUID` biçimindedir. `body`, Coordination.kt içindeki Packet nesnesidir. Profilde ad, rol, durum ve pil yüzdesi bulunur. Canlı iletide `location.point` içindeki `lat`, `lon`, `h` (WGS84 metre), `time` ile `bearing` (hareket yönü), `accuracy` ve `battery` bulunur. Bilinmeyen ölçümler boş bırakılır. Sohbet konumu yalnızca kullanıcı ilgili kutuyu işaretlediğinde eklenir. Paylaşılan çalışma alanı kodu, nokta ve değerlendirme bilgileri gönderilir. Sektör poligonu ayrıca paylaşılabilir.
+
+## Eski deneme odalarının elle temizlenmesi
+
+Firebase Console içinde doğru projeyi ve veritabanını seçin. Firestore → Data → rooms bölümünde yalnızca doğrulanmış deneme odalarını seçin. Önce yedek alın. Belge ayrıntıları menüsündeki Delete document işlemi members ve entries dahil tüm alt verileri kaldırır. Tür belirtilmemiş eski bir belgenin deneme kaydı olduğunu varsaymayın. Delete collection komutunu yalnızca koleksiyonun tamamı gözden çıkarılabilir test verisiyse kullanın. Bu işlem cihazlardaki Room verilerini temizlemez.
 
 ## Çevrimdışı davranış ve kapasite
 
 - Room Entry tablosu yerel görünümü, Pending tablosu gönderim sırasını saklar. Kimlik ve sürüm eşleşmeden kuyruk satırı kaldırılmaz. Durum ve işaret için son değişiklik korunur, ayrı sohbet iletilerinin her birine yeni kimlik verilir. Doğrulanmış ağ geri geldiğinde NetworkCallback ve ağ kısıtlı WorkManager işi kuyruğu işler.
 - Canlı konum akışı yalnızca kullanıcı tarafından başlatılan ön plan hizmetinde açılır. Her 15 saniyede veya son başarılı gönderimden 10 metreden fazla uzaklaşıldığında yeni ölçüm gönderilebilir. Bağlantı kesilince geçmiş koordinatlar kuyruğa alınmaz. Paylaşım durdurulduğunda son konum silme isteği sıraya alınır. Cihaz kapanır veya uygulama zorla durdurulursa son nokta yeniden açılışa, geri çekmeye veya süre sonuna kadar sunucuda kalabilir. Başka cihazların çevrimdışı kopyaları anında silinemez.
 - Ayrılma yerel oda içeriğini ve gönderilmemiş işlemleri kaldırır. Daha önce gönderilen kalıcı işaretleri gerekiyorsa ayrılmadan önce geri çekin. Sohbet geçmişi oda süresince kalır. Süre dolunca kurallar bulut erişimini engeller. Saklanan veriler ayrıca temizlenmelidir.
-- [TTL yapılandırması](https://firebase.google.com/docs/firestore/ttl) için `entries` koleksiyon grubunda `expires` alanını kullanın veya yetkili sunucuda temizleme işi çalıştırın. Üyelik alt koleksiyonlarını ayrıca temizleyin. Eski oda kodlarını yeniden açmamak için süresi dolan üst belgeyi koruyun. TTL alt koleksiyonları kendiliğinden silmez. TTL ve diğer işlemler ücret doğurabilir.
+- [TTL yapılandırmasını](https://firebase.google.com/docs/firestore/ttl) eski verileri ve saklama gereksinimlerini incelemeden etkinleştirmeyin. Üst oda belgesini koruyun ve davet kodlarını tekrar kullanmayın.
 - [Firestore kotalarını](https://firebase.google.com/docs/firestore/quotas) takip edin. Sabit konumda kesintisiz 15 saniye aralıkla tek kişi günde yaklaşık 5.760 yazma üretir. Dört kişinin bu hızda bir günlük kullanımı 23.040 yazmadır. Bu sayı günlük 20.000 ücretsiz yazmayı aşar. Hareket, dinleyici sayısı ve kuralların okuma maliyeti kullanımı artırabilir. Ücretsiz kotada kalma garantisi yoktur.
 
 ## Yerel test
@@ -44,4 +58,4 @@ firebase emulators:exec --only firestore --project demo-akub "node rules-tests/r
 node rules-tests/migration.test.mjs
 ```
 
-Kural testleri yalnızca 127.0.0.1 üzerindeki 8787 portunda, demo-akub emülatör veritabanını temizleyerek çalışır. Geçiş testi derlenmiş Room geçiş SQL'ini boş bir bellek veritabanında örnek 1. sürüm kayıtlarıyla sınar. Canlı sunucuda işlem yapmaz.
+Kural testleri yalnızca 127.0.0.1 üzerindeki 8787 portunda, demo-akub emülatör veritabanını temizleyerek çalışır. Geçiş testi derlenmiş Room geçiş SQL'ini boş bir bellek veritabanında örnek 1. ve 2. sürüm kayıtlarıyla sınar. Canlı sunucuda işlem yapmaz.

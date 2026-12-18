@@ -21,6 +21,58 @@ class DeviceTest {
         InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as FieldApp
 
     @Test
+    fun deletionPolicy() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(app, FieldDb::class.java).build()
+        try {
+            val dao = db.coordination()
+            val path = Path("A", Stage.ACTIVE, roomId = "room")
+            val p = Pos(41.0, 26.0, 30.0)
+            val site =
+                Worksite(path.uid, "A-1", p, "Lider", Triage.A, 2, 1, 0, null, 0, SiteState.ACTIVE)
+            val other = site.copy(code = "A-2", id = java.util.UUID.randomUUID().toString())
+            db.dao()
+                .importData(
+                    Dataset(shapes = listOf(Shape(path, listOf(p))), sites = listOf(site, other))
+                )
+            val op =
+                Operation(
+                    "room",
+                    "AKUB-1111",
+                    true,
+                    System.currentTimeMillis() + 60000,
+                    true,
+                    OperationMode.DRILL,
+                    "owner",
+                )
+            val one = DrillRemoval("room", path.uid, setOf(site.id))
+            dao.operation(op.copy(mode = OperationMode.REAL))
+            assertTrue(runCatching { db.eraseDrill(one, "owner") }.isFailure)
+            dao.operation(op)
+            assertTrue(runCatching { db.eraseDrill(one, "Lider") }.isFailure)
+            assertTrue(runCatching { db.eraseDrill(one.copy(cascade = true), "owner") }.isFailure)
+            assertTrue(
+                runCatching { db.eraseDrill(one.copy(remoteKeys = setOf("invalid")), "owner") }
+                    .isFailure
+            )
+            assertEquals(2, dao.linked(path.uid).size)
+            assertTrue(dao.pending().isEmpty())
+            dao.enqueue(Pending("room", "site_" + site.id, "site"))
+            assertEquals(setOf(site.id), db.eraseDrill(one, "owner"))
+            assertNotNull(dao.sector(path.uid))
+            assertEquals(
+                setOf(other.id),
+                db.eraseDrill(one.copy(sites = setOf(other.id), cascade = true), "owner"),
+            )
+            assertNull(dao.sector(path.uid))
+            assertTrue(db.dao().allVertices().isEmpty())
+            assertEquals(3, dao.pending().size)
+            assertTrue(dao.pending().all { it.kind == "erase" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun offlineTiles() {
         val bytes =
             ByteArrayOutputStream()
@@ -84,8 +136,9 @@ class DeviceTest {
                 assertEquals(Stage.DONE, restored.shapes.first().path.stage)
                 assertEquals(Kind.BASE, restored.pins.first().kind)
             }
-            db.dao().remove(shape.path)
-            assertTrue(db.dao().allVertices().isEmpty())
+            db.dao().removeTrack(shape.path.uid)
+            assertEquals(shape.path, db.dao().allPaths().single())
+            assertEquals(3, db.dao().allVertices().size)
         } finally {
             db.close()
         }

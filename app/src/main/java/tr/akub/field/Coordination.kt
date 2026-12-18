@@ -119,6 +119,7 @@ data class Packet(
     val location: Broadcast? = null,
     val pin: Pin? = null,
     val site: Worksite? = null,
+    val sector: Shape? = null,
     val attached: Pos? = null,
 )
 
@@ -153,6 +154,11 @@ data class WeatherCache(
     val body: String,
 )
 
+enum class OperationMode {
+    DRILL,
+    REAL,
+}
+
 @Entity
 data class Operation(
     @PrimaryKey val room: String,
@@ -160,7 +166,18 @@ data class Operation(
     val creator: Boolean,
     val expires: Long,
     val joined: Boolean = false,
-)
+    val mode: OperationMode? = null,
+    val ownerUid: String? = null,
+) {
+    fun permitsDeletion(id: String?, uid: String?, now: Long = System.currentTimeMillis()) =
+        room.isNotBlank() &&
+            room == id &&
+            joined &&
+            mode == OperationMode.DRILL &&
+            !uid.isNullOrBlank() &&
+            uid == ownerUid &&
+            expires > now
+}
 
 @Entity(primaryKeys = ["room", "key"])
 data class Entry(
@@ -206,6 +223,26 @@ abstract class CoordinationDao {
     @Query("SELECT * FROM Worksite") abstract suspend fun snapshotSites(): List<Worksite>
 
     @Upsert abstract suspend fun save(site: Worksite)
+
+    @Query("SELECT * FROM Operation WHERE room=:id")
+    abstract fun watch(id: String): Flow<Operation?>
+
+    @Query("SELECT * FROM Path WHERE uid=:id AND stage IS NOT NULL")
+    abstract suspend fun sector(id: String): Path?
+
+    @Query("SELECT * FROM Worksite WHERE id=:id") abstract suspend fun site(id: String): Worksite?
+
+    @Query("SELECT * FROM Worksite WHERE sector=:sector")
+    abstract suspend fun linked(sector: String): List<Worksite>
+
+    @Query("DELETE FROM Worksite WHERE id=:id AND sector=:sector")
+    abstract suspend fun removeSite(id: String, sector: String): Int
+
+    @Query("DELETE FROM Path WHERE uid=:id AND roomId=:room AND stage IS NOT NULL")
+    abstract suspend fun removeSector(id: String, room: String): Int
+
+    @Query("SELECT * FROM Entry WHERE room=:room AND kind IN ('site','sector')")
+    abstract suspend fun records(room: String): List<Entry>
 
     @Query("SELECT * FROM WeatherCache WHERE slot=1") abstract fun weather(): Flow<WeatherCache?>
 

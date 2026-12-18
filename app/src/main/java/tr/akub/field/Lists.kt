@@ -13,6 +13,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.zxing.*
 import com.google.zxing.qrcode.QRCodeWriter
 
@@ -24,7 +25,18 @@ fun Records(
     sites: List<Worksite>,
     room: String,
     entries: List<DisplayEntry>,
+    now: Long,
 ) {
+    val op by vm.sync.operation.collectAsStateWithLifecycle()
+    val uid by vm.sync.identity.collectAsStateWithLifecycle()
+    val allowed = op?.permitsDeletion(room, uid, now) == true
+    val remote =
+        entries.filter { it.row.owner != "self" && it.row.kind in listOf("site", "sector") }
+    var removal by remember(room) { mutableStateOf<Pair<String, DrillRemoval>?>(null) }
+    fun confirm(label: String, req: DrillRemoval) {
+        removal = label to req
+    }
+
     var delete by remember { mutableStateOf<(() -> Unit)?>(null) }
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -40,10 +52,16 @@ fun Records(
                 Alt("GPX / KML") { vm.tab = 4 }
             }
             Label("Çalışma alanı eklemek için sektör içinde bir noktaya dokunun.")
+            if (!allowed)
+                Label(
+                    "Sektör ve çalışma alanlarını yalnızca doğrulanmış tatbikat odasının sahibi silebilir."
+                )
         }
         if (d.shapes.isEmpty()) item { Label("Haritada alan çizin veya iz kaydını başlatın.") }
         d.shapes.forEach { shape ->
             val p = shape.path
+            val bound = room.isNotEmpty() && p.roomId == room
+            val editable = p.roomId == room.ifBlank { null }
             item(key = p.uid) {
                 Block {
                     Title(p.name)
@@ -61,8 +79,34 @@ fun Records(
                             vm.focus = shape.points.firstOrNull()
                             vm.tab = 1
                         }
-                        if (p.stage != null) Alt("Durum değiştir") { vm.stage(p) }
-                        if (p.uid != tracking) Alt("Sil") { delete = { vm.delete(p) } }
+                        if (p.stage != null) {
+                            if (editable) Alt("Durum değiştir") { vm.stage(p) }
+                            Btn("Sil", bound && allowed) {
+                                val ids = sites.filter { it.sector == p.uid }.map { it.id }.toSet()
+                                val keys =
+                                    remote
+                                        .filter { it.packet.site?.sector == p.uid }
+                                        .map { it.row.key }
+                                        .toSet()
+                                confirm(
+                                    p.name +
+                                        " sektörü ve bağlı " +
+                                        (ids.size + keys.size) +
+                                        " çalışma alanı",
+                                    DrillRemoval(room, p.uid, ids, keys, true),
+                                )
+                            }
+                        } else if (p.uid != tracking) Alt("Sil") { delete = { vm.delete(p) } }
+                    }
+                    if (p.stage != null) {
+                        if (!bound)
+                            Label(
+                                if (p.roomId == null) "Odaya bağlı değil • Silme kapalı"
+                                else "Başka odaya ait • Korumalı"
+                            )
+                        else if (entries.any { it.row.key == "sector_" + p.uid })
+                            Label("Sektör ekiple paylaşılıyor")
+                        else ShareControl(false) { vm.work { vm.sync.share(shape, true) } }
                     }
                 }
             }
@@ -77,12 +121,54 @@ fun Records(
                                 vm.statusFilter = null
                                 vm.lock(site.pin(), site = site.id)
                             }
-                            Alt("Güncelle") { vm.siteEditor = site }
-                        }
-                        if (room.isNotEmpty())
-                            ShareControl(entries.any { it.row.key == "site_" + site.id }) { on ->
-                                vm.work { vm.sync.share(site, on) }
+                            if (editable) Alt("Güncelle") { vm.siteEditor = site }
+                            Btn("Sil", allowed && bound) {
+                                confirm(
+                                    site.code + " çalışma alanı",
+                                    DrillRemoval(room, p.uid, setOf(site.id)),
+                                )
                             }
+                        }
+                        if (bound) {
+                            val shared = entries.any { it.row.key == "site_" + site.id }
+                            if (shared && !allowed) Label("Ekiple paylaşılıyor • Korumalı")
+                            else ShareControl(shared) { on -> vm.work { vm.sync.share(site, on) } }
+                        }
+                    }
+                }
+            }
+        }
+        if (remote.isNotEmpty()) item { Title("Ekipten gelen kayıtlar") }
+        items(remote, key = { it.row.key }) { item ->
+            val site = item.packet.site
+            val sector = item.packet.sector
+            Block {
+                if (site != null) Stamp(site) else Title("Sektör " + sector?.path?.name)
+                Label(item.packet.profile.name)
+                Actions {
+                    Btn("Harita") {
+                        if (site != null) vm.lock(site.pin(), site = site.id)
+                        else {
+                            vm.focus = sector?.points?.firstOrNull()
+                            vm.tab = 1
+                        }
+                    }
+                    Btn("Sil", allowed) {
+                        val keys =
+                            if (sector == null) emptySet()
+                            else
+                                remote
+                                    .filter { it.packet.site?.sector == sector.path.uid }
+                                    .map { it.row.key }
+                                    .toSet()
+                        val label =
+                            if (sector == null) site?.code + " paylaşımı"
+                            else
+                                sector.path.name +
+                                    " sektör paylaşımı ve bağlı " +
+                                    keys.size +
+                                    " çalışma alanı"
+                        confirm(label, DrillRemoval(room, remoteKeys = keys + item.row.key))
                     }
                 }
             }
@@ -105,6 +191,20 @@ fun Records(
                     }
             }
         }
+    }
+    removal?.let { (label, request) ->
+        AlertDialog(
+            { removal = null },
+            title = { Title("Tatbikat kaydı silinsin mi?") },
+            text = { Text(label + " kalıcı olarak silinecek. Bu işlem geri alınamaz.") },
+            confirmButton = {
+                Btn("Sil", allowed) {
+                    vm.work { vm.sync.erase(request) }
+                    removal = null
+                }
+            },
+            dismissButton = { Alt("İptal") { removal = null } },
+        )
     }
     delete?.let { action ->
         AlertDialog(

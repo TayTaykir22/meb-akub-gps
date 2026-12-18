@@ -1,4 +1,17 @@
-# AKUB 2.0 • Doğrulama notları
+# AKUB 2.1 • Silme politikası doğrulaması
+
+18 Aralık 2026 • tr.akub.field • 2.1.0 (3)
+
+- Debug APK Firebase istemci kaynaklarıyla derlendi. APK imzası doğrulandı. Kaynak arşivine google-services.json eklenmedi.
+- JVM testlerinin 16'sı da geçti. Android lint denetimi hata vermedi, 21 uyarı bildirdi.
+- Firestore emülatöründe değiştirilemez sahip ve tür, DRILL sahibi, diğer üyeler, kimliksiz kullanıcı, REAL ve tür bilgisi olmayan odalar sınandı. Kurallar canlı ortama dağıtılmadı.
+- Üretilen Room 1 → 2 → 3 geçiş kodu bellek içindeki SQLite üzerinde sınandı. Eski kayıtlar ve kuyruk korundu. RESTRICT kısıtı çalıştı.
+- Android emülatöründeki deletionPolicy testi yetkisiz ve eski onaylı isteklerin reddini, işlem geri almayı, tekil ve toplu silmeyi, alt noktaların kaldırılmasını ve kuyruğu sınar.
+- İki gerçek cihaz arasında Firebase ile çevrimdışı silme ve tekrar bağlanma doğrulanmadı. Sahaya çıkmadan önce ayrı bir test projesiyle bu senaryoyu sınayın.
+
+---
+
+## AKUB 2.0 • Geçmiş sürüm notları
 
 17 Aralık 2026 • Windows, JDK 21, Android SDK 36, Android 37 emülatörü. Cihaz görüntülerindeki konumlar ve olay verileri test amaçlıdır.
 

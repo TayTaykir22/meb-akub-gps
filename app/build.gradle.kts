@@ -13,8 +13,8 @@ android {
         applicationId = "tr.akub.field"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "2.1.0"
         val config = file("google-services.json")
         if (config.exists()) {
             val json = JsonSlurper().parse(config) as Map<*, *>

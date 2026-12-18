@@ -47,6 +47,7 @@ data class Path(
     val name: String,
     val stage: Stage? = null,
     @PrimaryKey val uid: String = UUID.randomUUID().toString(),
+    val roomId: String? = null,
 )
 
 @Entity(
@@ -104,7 +105,8 @@ abstract class FieldDao {
 
     @Update abstract suspend fun update(path: Path)
 
-    @Delete abstract suspend fun remove(path: Path)
+    @Query("DELETE FROM Path WHERE uid=:id AND stage IS NULL")
+    abstract suspend fun removeTrack(id: String)
 
     @Delete abstract suspend fun remove(pin: Pin)
 
@@ -132,8 +134,8 @@ abstract class FieldDao {
             Entry::class,
             Pending::class,
         ],
-    version = 2,
-    autoMigrations = [AutoMigration(from = 1, to = 2)],
+    version = 3,
+    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3)],
 )
 abstract class FieldDb : RoomDatabase() {
     abstract fun dao(): FieldDao
