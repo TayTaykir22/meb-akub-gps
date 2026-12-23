@@ -25,10 +25,23 @@ class DeviceTest {
         val db = Room.inMemoryDatabaseBuilder(app, FieldDb::class.java).build()
         try {
             val dao = db.coordination()
-            val path = Path("A", Stage.ACTIVE, roomId = "room")
+            val path = Path("A", Stage.ACTIVE, roomId = "room", creatorUid = "author")
             val p = Pos(41.0, 26.0, 30.0)
             val site =
-                Worksite(path.uid, "A-1", p, "Lider", Triage.A, 2, 1, 0, null, 0, SiteState.ACTIVE)
+                Worksite(
+                    path.uid,
+                    "A-1",
+                    p,
+                    "Lider",
+                    Triage.A,
+                    2,
+                    1,
+                    0,
+                    null,
+                    0,
+                    SiteState.ACTIVE,
+                    creatorUid = "author",
+                )
             val other = site.copy(code = "A-2", id = java.util.UUID.randomUUID().toString())
             db.dao()
                 .importData(
@@ -43,30 +56,49 @@ class DeviceTest {
                     true,
                     OperationMode.DRILL,
                     "owner",
+                    "author",
                 )
             val one = DrillRemoval("room", path.uid, setOf(site.id))
-            dao.operation(op.copy(mode = OperationMode.REAL))
-            assertTrue(runCatching { db.eraseDrill(one, "owner") }.isFailure)
-            dao.operation(op)
-            assertTrue(runCatching { db.eraseDrill(one, "Lider") }.isFailure)
-            assertTrue(runCatching { db.eraseDrill(one.copy(cascade = true), "owner") }.isFailure)
+            val pin = Pin("A", Kind.BASE, p, id = 1, roomId = "room", creatorUid = "author")
+            db.dao().add(pin)
+            val removePin = DrillRemoval("room", pinId = 1)
+            val input = Dataset(shapes = listOf(Shape(Path("B", Stage.ACTIVE), listOf(p))))
             assertTrue(
-                runCatching { db.eraseDrill(one.copy(remoteKeys = setOf("invalid")), "owner") }
-                    .isFailure
+                runCatching { db.storeMission(input, "", "author") }.exceptionOrNull()
+                    is InactiveRoom
             )
+            assertTrue(
+                runCatching { db.saveWorksite(site, "room", "author", true) }.exceptionOrNull()
+                    is InactiveRoom
+            )
+            dao.operation(op.copy(mode = OperationMode.REAL))
+            assertTrue(runCatching { db.eraseDrill(one, "author") }.isFailure)
+            assertTrue(runCatching { db.eraseDrill(removePin, "author") }.isFailure)
+            assertEquals(pin, db.dao().pin(1))
+            dao.operation(op.copy(memberUid = "owner"))
+            assertTrue(runCatching { db.eraseDrill(one, "owner") }.isFailure)
+            assertTrue(runCatching { db.eraseDrill(removePin, "owner") }.isFailure)
+            dao.operation(op)
+            assertTrue(runCatching { db.eraseDrill(one.copy(cascade = true), "author") }.isFailure)
+            val all = one.copy(cascade = true, sites = linkedSetOf(site.id, other.id))
+            dao.updateSite(other.copy(creatorUid = "someone"))
+            assertTrue(runCatching { db.eraseDrill(all, "author") }.isFailure)
+            dao.updateSite(other)
             assertEquals(2, dao.linked(path.uid).size)
             assertTrue(dao.pending().isEmpty())
             dao.enqueue(Pending("room", "site_" + site.id, "site"))
-            assertEquals(setOf(site.id), db.eraseDrill(one, "owner"))
+            assertEquals(setOf(site.id), db.eraseDrill(one, "author"))
             assertNotNull(dao.sector(path.uid))
             assertEquals(
                 setOf(other.id),
-                db.eraseDrill(one.copy(sites = setOf(other.id), cascade = true), "owner"),
+                db.eraseDrill(one.copy(sites = setOf(other.id), cascade = true), "author"),
             )
             assertNull(dao.sector(path.uid))
             assertTrue(db.dao().allVertices().isEmpty())
-            assertEquals(3, dao.pending().size)
-            assertTrue(dao.pending().all { it.kind == "erase" })
+            db.eraseDrill(removePin, "author")
+            assertNull(db.dao().pin(1))
+            assertEquals(4, dao.pending().size)
+            assertTrue(dao.pending().all { it.kind == "erase" && it.actor == "author" })
         } finally {
             db.close()
         }
@@ -136,7 +168,7 @@ class DeviceTest {
                 assertEquals(Stage.DONE, restored.shapes.first().path.stage)
                 assertEquals(Kind.BASE, restored.pins.first().kind)
             }
-            db.dao().removeTrack(shape.path.uid)
+            db.dao().removeTrack(shape.path.uid, "r", "a")
             assertEquals(shape.path, db.dao().allPaths().single())
             assertEquals(3, db.dao().allVertices().size)
         } finally {

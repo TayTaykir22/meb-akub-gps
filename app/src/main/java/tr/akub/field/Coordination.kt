@@ -59,6 +59,7 @@ data class Worksite(
     val state: SiteState,
     val modified: Long = System.currentTimeMillis(),
     @PrimaryKey val id: String = UUID.randomUUID().toString(),
+    val creatorUid: String? = null,
 ) {
     fun hazardText() =
         hazards.filterIndexed { i, _ -> hazardsMask and (1 shl i) != 0 }.joinToString(" • ")
@@ -168,15 +169,23 @@ data class Operation(
     val joined: Boolean = false,
     val mode: OperationMode? = null,
     val ownerUid: String? = null,
+    val memberUid: String? = null,
+    val creationApproved: Boolean? = null,
 ) {
-    fun permitsDeletion(id: String?, uid: String?, now: Long = System.currentTimeMillis()) =
+    fun active(id: String?, uid: String?, now: Long = System.currentTimeMillis()) =
         room.isNotBlank() &&
             room == id &&
             joined &&
-            mode == OperationMode.DRILL &&
             !uid.isNullOrBlank() &&
-            uid == ownerUid &&
+            memberUid == uid &&
             expires > now
+
+    fun permitsDeletion(
+        id: String?,
+        uid: String?,
+        author: String?,
+        now: Long = System.currentTimeMillis(),
+    ) = active(id, uid, now) && mode == OperationMode.DRILL && uid == author
 }
 
 @Entity(primaryKeys = ["room", "key"])
@@ -187,6 +196,7 @@ data class Entry(
     val kind: String,
     val body: String,
     val time: Long,
+    val inactive: Boolean? = null,
 )
 
 @Entity(primaryKeys = ["room", "key"])
@@ -195,6 +205,7 @@ data class Pending(
     val key: String,
     val kind: String,
     val revision: String = UUID.randomUUID().toString(),
+    val actor: String? = null,
 )
 
 data class DisplayEntry(val row: Entry, val packet: Packet)
@@ -222,7 +233,7 @@ abstract class CoordinationDao {
 
     @Query("SELECT * FROM Worksite") abstract suspend fun snapshotSites(): List<Worksite>
 
-    @Upsert abstract suspend fun save(site: Worksite)
+    @Update abstract suspend fun updateSite(site: Worksite): Int
 
     @Query("SELECT * FROM Operation WHERE room=:id")
     abstract fun watch(id: String): Flow<Operation?>
@@ -235,11 +246,13 @@ abstract class CoordinationDao {
     @Query("SELECT * FROM Worksite WHERE sector=:sector")
     abstract suspend fun linked(sector: String): List<Worksite>
 
-    @Query("DELETE FROM Worksite WHERE id=:id AND sector=:sector")
-    abstract suspend fun removeSite(id: String, sector: String): Int
+    @Query("DELETE FROM Worksite WHERE id=:id AND sector=:sector AND creatorUid=:uid")
+    abstract suspend fun removeSite(id: String, sector: String, uid: String): Int
 
-    @Query("DELETE FROM Path WHERE uid=:id AND roomId=:room AND stage IS NOT NULL")
-    abstract suspend fun removeSector(id: String, room: String): Int
+    @Query(
+        "DELETE FROM Path WHERE uid=:id AND roomId=:room AND creatorUid=:uid AND stage IS NOT NULL"
+    )
+    abstract suspend fun removeSector(id: String, room: String, uid: String): Int
 
     @Query("SELECT * FROM Entry WHERE room=:room AND kind IN ('site','sector')")
     abstract suspend fun records(room: String): List<Entry>
@@ -282,13 +295,9 @@ abstract class CoordinationDao {
 
     @Query("DELETE FROM Pending WHERE room=:room") abstract suspend fun cancelPending(room: String)
 
-    @Query("DELETE FROM Entry WHERE room=:room") abstract suspend fun clearEntries(room: String)
-
-    @Query("DELETE FROM Operation WHERE room=:room") abstract suspend fun forget(room: String)
-
     @Transaction
-    open suspend fun stage(row: Entry, delete: Boolean = false) {
-        if (delete) remove(row.room, row.key) else put(row)
-        enqueue(Pending(row.room, row.key, if (delete) "delete" else row.kind))
+    open suspend fun stage(row: Entry, actor: String? = null) {
+        put(row)
+        enqueue(Pending(row.room, row.key, row.kind, actor = actor))
     }
 }

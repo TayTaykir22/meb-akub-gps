@@ -89,7 +89,7 @@ fun FieldMap(
                         object : MapEventsReceiver {
                             override fun singleTapConfirmedHelper(p: GeoPoint): Boolean {
                                 if (vm.drawing && vm.draft.size < 1000)
-                                    vm.draft = vm.draft + Pos(p.latitude, p.longitude)
+                                    vm.vertex(Pos(p.latitude, p.longitude))
                                 else if (!vm.drawing) vm.pending = Pos(p.latitude, p.longitude)
                                 return true
                             }
@@ -266,11 +266,11 @@ fun FieldMap(
         Actions {
             if (!vm.drawing) {
                 Btn("Koordinatlar") { vm.tab = 0 }
-                Alt("Sektör çiz") { vm.drawing = true }
+                Alt("Sektör çiz") { vm.startDrawing() }
                 Alt("Veri") { vm.tab = 4 }
                 Alt("Koordinat gir") { manual = true }
             } else {
-                Btn("Kaydet", vm.draft.size >= 3) { saving = true }
+                Btn("Kaydet", vm.draft.size >= 3) { if (vm.requireRoom()) saving = true }
                 Alt("Koordinat gir") { manual = true }
                 Alt("Geri al") { vm.draft = vm.draft.dropLast(1) }
                 Alt("İptal") {
@@ -353,7 +353,7 @@ fun FieldMap(
     }
     if (manual)
         CoordinateDialog({ manual = false }) { p ->
-            if (vm.drawing) vm.draft = vm.draft + p else vm.pending = p
+            if (vm.drawing) vm.vertex(p) else vm.pending = p
             map.controller.setCenter(p.geo())
             manual = false
         }

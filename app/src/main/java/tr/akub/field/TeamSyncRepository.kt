@@ -24,7 +24,7 @@ private val json = Gson()
 
 fun decode(row: Entry): DisplayEntry? =
     runCatching {
-            require(row.body.length <= 20000)
+            require(row.inactive != true && row.body.length <= 20000)
             val p = json.fromJson(row.body, Packet::class.java)
             val profile = p.profile
             require(
@@ -131,20 +131,48 @@ class TeamSyncRepository(private val app: FieldApp) {
 
     private fun userId() = if (configured) auth.currentUser?.uid else null
 
-    suspend fun erase(request: DrillRemoval) {
+    fun active() = operation.value?.active(current.value, userId()) == true
+
+    suspend fun insert(data: Dataset, expectedRoom: String = current.value) {
+        app.db.withTransaction {
+            if (expectedRoom != current.value) throw InactiveRoom()
+            app.db.storeMission(data, expectedRoom, userId())
+        }
+    }
+
+    suspend fun save(site: Worksite, editing: Boolean): Worksite =
+        app.db.withTransaction { app.db.saveWorksite(site, current.value, userId(), editing) }
+
+    suspend fun changeStage(path: Path): Path =
+        app.db.withTransaction {
+            val id = current.value
+            app.db.requireActive(id, userId())
+            val old = requireNotNull(dao.sector(path.uid))
+            require(old.roomId == id)
+            old.copy(stage = Stage.entries[(old.stage!!.ordinal + 1) % 3]).also {
+                app.dao.update(it)
+            }
+        }
+
+    suspend fun erase(request: DrillRemoval): Boolean {
         val result =
             mutex.withLock {
-                if (current.value != request.room) return
+                if (
+                    current.value != request.room ||
+                        request.track != null && app.gps.recording.value == request.track
+                )
+                    return false
                 try {
                     app.db.eraseDrill(request, userId())
                 } catch (e: IllegalArgumentException) {
                     app.gps.error.value =
                         "Silme yetkisi veya bağlı kayıtlar değişti • Listeyi kontrol edin"
-                    return
+                    return false
                 }
             }
         schedule()
         removed.emit(result)
+        return true
     }
 
     val code = MutableStateFlow(prefs.getString("code", "").orEmpty())
@@ -247,40 +275,20 @@ class TeamSyncRepository(private val app: FieldApp) {
                                                     doc.getString("kind") ?: return@mapNotNull null,
                                                     doc.getString("body") ?: return@mapNotNull null,
                                                     doc.getLong("time") ?: return@mapNotNull null,
+                                                    inactive = doc.getBoolean("active") == false,
                                                 )
-                                            if (decode(entry) != null) entry else null
+                                            if (entry.inactive == true || decode(entry) != null)
+                                                entry
+                                            else null
                                         }
                                     app.db.withTransaction {
                                         if (current.value == id) {
                                             val previous = dao.remote(id).associateBy { it.key }
-                                            val outbox = dao.pending().filter { it.room == id }
-                                            val present =
-                                                snapshot.documents.mapTo(mutableSetOf()) { it.id }
-                                            // A drill owner may have removed one of our published
-                                            // records.
-                                            // Keep private originals and any edits still in the
-                                            // outbox.
-                                            if (
-                                                uid != null &&
-                                                    dao.operation(id)?.mode == OperationMode.DRILL
-                                            ) {
-                                                dao.records(id)
-                                                    .filter { row ->
-                                                        row.owner == "self" &&
-                                                            uid + "_" + row.key !in present &&
-                                                            outbox.none { it.key == row.key }
-                                                    }
-                                                    .forEach { dao.remove(id, it.key) }
-                                            }
-                                            val pendingDeletes =
-                                                outbox
-                                                    .filter { it.kind == "eraseRemote" }
-                                                    .map { it.key }
-                                                    .toSet()
-                                            val keep =
-                                                rows.mapTo(mutableSetOf()) { it.key } -
-                                                    pendingDeletes
-                                            (previous.keys - keep).forEach { dao.remove(id, it) }
+                                            val keep = rows.mapTo(mutableSetOf()) { it.key }
+                                            if (dao.operation(id)?.mode == OperationMode.DRILL)
+                                                (previous.keys - keep).forEach {
+                                                    dao.remove(id, it)
+                                                }
                                             rows
                                                 .filter { it.key in keep && previous[it.key] != it }
                                                 .forEach { dao.put(it) }
@@ -318,23 +326,36 @@ class TeamSyncRepository(private val app: FieldApp) {
         name: String,
         role: String,
         mode: OperationMode? = null,
-    ) {
-        val codeValue = raw.trim().uppercase(java.util.Locale.ROOT)
-        val id = roomKey(codeValue)
-        require(name.isNotBlank() && role in roles && current.value.isEmpty())
-        if (dao.pending().any { it.room == id && it.kind == "leave" }) {
-            app.gps.error.value = "Önce çevrimiçi olarak önceki ayrılma işlemini tamamlayın"
-            return
+        passcode: String? = null,
+    ) =
+        mutex.withLock {
+            if (create && !validCreationCode(passcode)) {
+                app.gps.error.value = "Hatalı oda oluşturma şifresi."
+                return@withLock
+            }
+            val codeValue = raw.trim().uppercase(java.util.Locale.ROOT)
+            val id = roomKey(codeValue)
+            require(name.isNotBlank() && role in roles && current.value.isEmpty())
+            if (dao.pending().any { it.room == id && it.kind == "leave" }) {
+                app.gps.error.value = "Önce çevrimiçi olarak önceki ayrılma işlemini tamamlayın"
+                return
+            }
+            require(create == (mode != null))
+            val op =
+                Operation(
+                    id,
+                    codeValue,
+                    create,
+                    System.currentTimeMillis() + ROOM_LIFE,
+                    mode = mode,
+                    creationApproved = create,
+                )
+            dao.operation(op)
+            prefs.edit().putString("room", id).putString("code", codeValue).apply()
+            code.value = codeValue
+            current.value = id
+            update(name, role, profile.value.status)
         }
-        require(create == (mode != null))
-        val op =
-            Operation(id, codeValue, create, System.currentTimeMillis() + ROOM_LIFE, mode = mode)
-        dao.operation(op)
-        prefs.edit().putString("room", id).putString("code", codeValue).apply()
-        code.value = codeValue
-        current.value = id
-        update(name, role, profile.value.status)
-    }
 
     suspend fun update(name: String, role: String, status: String) {
         require(
@@ -361,60 +382,70 @@ class TeamSyncRepository(private val app: FieldApp) {
     }
 
     suspend fun share(pin: Pin, enable: Boolean) =
-        send("pin_${pin.id}", "pin", Packet(profile.value, pin = pin), !enable)
+        publish("pin_" + pin.id, "pin", Packet(profile.value, pin = pin), enable)
 
     suspend fun share(site: Worksite, enable: Boolean) =
-        publish(site.sector, "site_" + site.id, "site", Packet(profile.value, site = site), enable)
+        publish("site_" + site.id, "site", Packet(profile.value, site = site), enable)
 
     suspend fun share(shape: Shape, enable: Boolean) =
-        publish(
-            shape.path.uid,
-            "sector_" + shape.path.uid,
-            "sector",
-            Packet(profile.value, sector = shape),
-            enable,
-        )
+        publish("sector_" + shape.path.uid, "sector", Packet(profile.value, sector = shape), enable)
 
-    private suspend fun publish(
-        sector: String,
-        key: String,
-        kind: String,
-        packet: Packet,
-        enable: Boolean,
-    ) {
+    private suspend fun publish(key: String, kind: String, packet: Packet, enable: Boolean) {
         val id = current.value
         val accepted =
             app.db.withTransaction {
-                val op = dao.operation(id) ?: return@withTransaction false
-                if (
-                    id.isEmpty() ||
-                        dao.sector(sector)?.roomId != id ||
-                        op.expires <= System.currentTimeMillis()
-                )
-                    return@withTransaction false
-                if (!enable && !op.permitsDeletion(id, userId())) return@withTransaction false
-                if (packet.site != null && dao.site(packet.site.id) != packet.site)
-                    return@withTransaction false
-                val row =
-                    Entry(id, key, "self", kind, json.toJson(packet), System.currentTimeMillis())
-                if (enable && decode(row) == null) return@withTransaction false
-                dao.stage(row, !enable)
+                val uid = userId() ?: throw InactiveRoom()
+                val op = app.db.requireActive(id, uid)
+                if (id != current.value) throw InactiveRoom()
+                val own =
+                    when {
+                        packet.site != null ->
+                            dao.site(packet.site.id) == packet.site &&
+                                packet.site.creatorUid == uid &&
+                                dao.sector(packet.site.sector)?.roomId == id
+                        packet.sector != null ->
+                            dao.sector(packet.sector.path.uid) == packet.sector.path &&
+                                packet.sector.path.creatorUid == uid &&
+                                packet.sector.path.roomId == id
+                        packet.pin != null ->
+                            app.dao.pin(packet.pin.id) == packet.pin &&
+                                packet.pin.roomId == id &&
+                                packet.pin.creatorUid == uid
+                        else -> false
+                    }
+                if (!own) return@withTransaction false
+                if (enable) {
+                    val row =
+                        Entry(
+                            id,
+                            key,
+                            "self",
+                            kind,
+                            json.toJson(packet),
+                            System.currentTimeMillis(),
+                        )
+                    if (decode(row) == null) return@withTransaction false
+                    dao.stage(row, uid)
+                } else {
+                    if (op.mode != OperationMode.DRILL) return@withTransaction false
+                    dao.queueRemoval(id, key, uid)
+                }
                 true
             }
         if (accepted) schedule()
         else app.gps.error.value = "Paylaşım değişmedi • Oda, yetki ve kayıt boyutunu kontrol edin"
     }
 
-    private suspend fun send(key: String, kind: String, packet: Packet, delete: Boolean = false) {
+    private suspend fun send(key: String, kind: String, packet: Packet) {
         val id = current.value
-        require(id.isNotEmpty())
+        require(id.isNotEmpty() && kind in listOf("profile", "chat"))
         if ((dao.operation(id)?.expires ?: 0) <= System.currentTimeMillis()) {
             app.gps.error.value = "Oda süresi doldu"
             return
         }
         val row = Entry(id, key, "self", kind, json.toJson(packet), System.currentTimeMillis())
-        require(delete || decode(row) != null)
-        dao.stage(row, delete)
+        require(decode(row) != null)
+        dao.stage(row, userId())
         schedule()
     }
 
@@ -429,7 +460,7 @@ class TeamSyncRepository(private val app: FieldApp) {
 
     suspend fun revoke(id: String) {
         if (id.isBlank() || !configured) return
-        if (dao.operation(id) != null) dao.enqueue(Pending(id, "live", "stop"))
+        if (dao.operation(id) != null) dao.enqueue(Pending(id, "live", "stop", actor = userId()))
         if (prefs.getString("broadcastRoom", null) == id)
             prefs.edit().remove("broadcastRoom").apply()
         schedule()
@@ -439,36 +470,18 @@ class TeamSyncRepository(private val app: FieldApp) {
         mutex.withLock {
             val id = current.value
             if (id.isBlank()) return
-            if (
-                configured &&
-                    dao.operation(id)?.joined == true &&
-                    (dao.operation(id)?.expires ?: 0) > System.currentTimeMillis() &&
-                    dao.pending().any {
-                        it.room == id &&
-                            (it.kind.startsWith("erase") ||
-                                it.kind in listOf("site", "sector") ||
-                                (it.kind == "delete" &&
-                                    (it.key.startsWith("site_") || it.key.startsWith("sector_"))))
-                    }
-            ) {
-                app.gps.error.value = "Sektör ve çalışma alanı işlemlerinin eşitlenmesini bekleyin"
-                return
-            }
+            val op = dao.operation(id)
             sharing.value = false
             app.stopService(Intent(app, LocationSharingService::class.java))
-            current.value = ""
+            app.db.withTransaction {
+                current.value = ""
+                if (configured && op?.joined == true) {
+                    dao.enqueue(Pending(id, "live", "stop", actor = op.memberUid))
+                    dao.enqueue(Pending(id, "leave", "leave", actor = op.memberUid))
+                } else dao.cancelPending(id)
+            }
             code.value = ""
             prefs.edit().remove("room").remove("code").remove("broadcastRoom").apply()
-            app.db.withTransaction {
-                val op = dao.operation(id)
-                dao.cancelPending(id)
-                dao.clearEntries(id)
-                if (configured && op?.joined == true) {
-                    dao.enqueue(Pending(id, "live", "stop"))
-                    dao.enqueue(Pending(id, "profile", "delete"))
-                    dao.enqueue(Pending(id, "leave", "leave"))
-                } else dao.forget(id)
-            }
             schedule()
         }
 
@@ -500,7 +513,12 @@ class TeamSyncRepository(private val app: FieldApp) {
                     val snap = tx.get(ref)
                     val exp =
                         if (!snap.exists()) {
-                            require(op.creator && !op.joined && op.mode != null)
+                            require(
+                                op.creator &&
+                                    op.creationApproved == true &&
+                                    !op.joined &&
+                                    op.mode != null
+                            )
                             tx.set(
                                 ref,
                                 mapOf(
@@ -520,9 +538,13 @@ class TeamSyncRepository(private val app: FieldApp) {
                             requireNotNull(snap.getTimestamp("expires")).toDate().time
                         }
                     require(exp > System.currentTimeMillis())
-                    tx.set(ref.collection("members").document(uid), mapOf("uid" to uid))
+                    tx.set(
+                        ref.collection("members").document(uid),
+                        mapOf("uid" to uid, "active" to true),
+                    )
                     op.copy(
                         joined = true,
+                        memberUid = uid,
                         expires = exp,
                         ownerUid =
                             if (snap.exists()) requireNotNull(snap.getString("owner")) else uid,
@@ -539,15 +561,41 @@ class TeamSyncRepository(private val app: FieldApp) {
     private fun document(id: String, uid: String, key: String) =
         roomRef(id).collection("entries").document(uid + "_" + key)
 
-    private fun fields(uid: String, kind: String, body: String, time: Long, expiry: Long) =
+    private fun fields(uid: String, kind: String, body: String, time: Long, op: Operation) =
         mapOf(
             "owner" to uid,
             "kind" to kind,
             "body" to body,
             "time" to time,
             "updated" to FieldValue.serverTimestamp(),
-            "expires" to com.google.firebase.Timestamp(java.util.Date(expiry)),
+            "active" to true,
+            "expires" to
+                if (op.mode == OperationMode.DRILL)
+                    com.google.firebase.Timestamp(java.util.Date(op.expires))
+                else null,
         )
+
+    // A stopped broadcast keeps its document but must no longer expose a live fix.
+    private suspend fun deactivate(op: Operation, uid: String, key: String) {
+        val ref = document(op.room, uid, key)
+        store
+            .runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (snap.exists() && snap.getBoolean("active") != false) {
+                    val data =
+                        fields(
+                            uid,
+                            key,
+                            if (key == "live") "{}" else requireNotNull(snap.getString("body")),
+                            System.currentTimeMillis(),
+                            op,
+                        )
+                    tx.set(ref, data + ("active" to false))
+                }
+                true
+            }
+            .await()
+    }
 
     suspend fun flush(): Boolean {
         if (!configured) return true
@@ -563,7 +611,15 @@ class TeamSyncRepository(private val app: FieldApp) {
                             ?: requireNotNull(auth.signInAnonymously().await().user).uid
                     // Revocation must not wait for a different room to accept a new invitation.
                     for (p in pending.filter { it.kind == "stop" }) {
-                        document(p.room, uid, "live").delete().await()
+                        val op = dao.operation(p.room)
+                        if (
+                            op != null &&
+                                op.joined &&
+                                op.expires > System.currentTimeMillis() &&
+                                (p.actor == null || p.actor == uid) &&
+                                (op.memberUid == null || op.memberUid == uid)
+                        )
+                            deactivate(op, uid, "live")
                         dao.ack(p.room, p.key, p.revision)
                     }
                     if (
@@ -583,38 +639,51 @@ class TeamSyncRepository(private val app: FieldApp) {
                             continue
                         }
                         if (!op.joined) continue
-                        val protected =
-                            p.kind == "erase" ||
-                                p.kind == "eraseRemote" ||
-                                (p.kind == "delete" &&
-                                    (p.key.startsWith("site_") || p.key.startsWith("sector_")))
-                        if (protected && !op.permitsDeletion(p.room, uid)) {
-                            if (p.kind == "delete") {
-                                dao.ack(p.room, p.key, p.revision)
-                                continue
-                            }
-                            notice.value = "Silme bekliyor • Oda sahibinin oturumu gerekli"
+                        if (p.actor != null && p.actor != uid) {
+                            notice.value = "Eşitleme için önceki kullanıcı oturumu gerekli"
                             return@withTimeout false
                         }
-                        val row = dao.entry(p.room, p.key)
-                        val ref =
-                            if (p.kind == "eraseRemote")
-                                roomRef(p.room).collection("entries").document(p.key)
-                            else document(p.room, uid, p.key)
-                        if (p.kind == "leave") {
-                            roomRef(p.room).collection("members").document(uid).delete().await()
-                            dao.forget(p.room)
-                        } else if (protected || p.kind == "delete") {
-                            ref.delete().await()
-                        } else if (row != null) {
-                            val data =
-                                fields(uid, p.kind, row.body, row.time, op.expires)
-                                    .toMutableMap<String, Any?>()
-                            if (
-                                p.kind in listOf("site", "sector") && op.mode != OperationMode.DRILL
-                            )
-                                data["expires"] = null
-                            ref.set(data).await()
+                        val ref = document(p.room, uid, p.key)
+                        when (p.kind) {
+                            "leave" -> {
+                                deactivate(op, uid, "profile")
+                                roomRef(p.room)
+                                    .collection("members")
+                                    .document(uid)
+                                    .set(mapOf("uid" to uid, "active" to false))
+                                    .await()
+                                dao.operation(op.copy(joined = false))
+                            }
+                            "erase" ->
+                                if (
+                                    op.permitsDeletion(p.room, uid, p.actor) &&
+                                        p.key.matches(
+                                            Regex("(pin_[0-9]{1,19}|(sector|site)_[a-f0-9-]{36})")
+                                        )
+                                ) {
+                                    store
+                                        .runTransaction { tx ->
+                                            val doc = tx.get(ref)
+                                            if (doc.exists()) {
+                                                require(doc.getString("owner") == uid)
+                                                tx.delete(ref)
+                                            }
+                                            true
+                                        }
+                                        .await()
+                                }
+                            // v3 requests have no proven author. Never replay an owner override.
+                            "eraseRemote",
+                            "delete" -> Unit
+                            "pin",
+                            "site",
+                            "sector",
+                            "profile",
+                            "chat" ->
+                                dao.entry(p.room, p.key)?.let { row ->
+                                    if (row.owner == "self")
+                                        ref.set(fields(uid, p.kind, row.body, row.time, op)).await()
+                                }
                         }
                         dao.ack(p.room, p.key, p.revision)
                     }
@@ -656,7 +725,7 @@ class TeamSyncRepository(private val app: FieldApp) {
                         )
                         tx.set(
                             document(id, uid, "live"),
-                            fields(uid, "live", body, b.point.time, op.expires),
+                            fields(uid, "live", body, b.point.time, op),
                         )
                         true
                     }

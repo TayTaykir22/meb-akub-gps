@@ -201,6 +201,19 @@ fun Console(vm: FieldModel) {
     }
     val sites by vm.sites.collectAsStateWithLifecycle()
     val room by vm.sync.room.collectAsStateWithLifecycle()
+    val networkAvailable by vm.sync.online.collectAsStateWithLifecycle()
+    UpdatePrompt(
+        vm,
+        networkAvailable,
+        room.isEmpty() &&
+            tracking == null &&
+            vm.tab == 1 &&
+            !vm.drawing &&
+            vm.siteEditor == null &&
+            vm.pending == null &&
+            vm.target == null &&
+            !vm.busy,
+    )
     val rawEntries by vm.sync.entries.collectAsStateWithLifecycle()
     val entries = remember(rawEntries, room) { rawEntries.filter { it.row.room == room } }
     val crew = remember(entries) { crews(entries) }

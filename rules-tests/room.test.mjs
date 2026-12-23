@@ -35,15 +35,21 @@ for (const mode of ['REAL','DRILL',null]) {
   else await env.withSecurityRulesDisabled(ctx=>setDoc(doc(ctx.firestore(),r),{owner:'alpha',expires}))
   for(const [db,uid] of [[a,'alpha'],[b,'bravo']])
     await assertSucceeds(setDoc(doc(db,r+'/members/'+uid),{uid}))
-  for(const kind of ['site','sector']) for(const [db,owner] of [[a,'alpha'],[b,'bravo']]){
-    const key=r+'/entries/'+owner+'_'+kind+'_'+suffix
-    const record={...row,expires:mode==="DRILL"?expires:null,owner,kind,body:'{"role":"Lider"}'}
+  for(const kind of ['site','sector','pin','live','chat','profile']) for(const [db,owner] of [[a,'alpha'],[b,'bravo']]){
+    const key=r+'/entries/'+owner+'_'+kind+(['live','profile'].includes(kind)?'':kind==='pin'?'_123':'_'+suffix)
+    const record={...row,active:true,time:Date.now(),expires:mode==="DRILL"?expires:null,owner,kind,body:'{"role":"Lider"}'}
     await assertSucceeds(setDoc(doc(db,key),record))
-    await assertFails(setDoc(doc(db,key),{...record,kind:'pin'}))
-    await assertFails(deleteDoc(doc(b,key)))
+    await assertFails(setDoc(doc(db,key),{...record,kind:kind==='pin'?'site':'pin'}))
+    if (mode!=='DRILL') await assertFails(setDoc(doc(db,key),{...record,expires}))
+    if (['live','profile'].includes(kind)) await assertSucceeds(setDoc(doc(db,key),{...record,active:false}))
+    else await assertFails(setDoc(doc(db,key),{...record,active:false}))
+    await assertFails(deleteDoc(doc(owner==='alpha'?b:a,key)))
     await assertFails(deleteDoc(doc(anon,key)))
-    for(let i=0;i<2;i++) await (mode==='DRILL'?assertSucceeds:assertFails)(deleteDoc(doc(a,key)))
+    await (mode==='DRILL'?assertSucceeds:assertFails)(deleteDoc(doc(db,key)))
   }
+  if(mode!=='DRILL') await assertFails(deleteDoc(doc(b,r+'/members/bravo')))
+  await assertSucceeds(setDoc(doc(b,r+'/members/bravo'),{uid:'bravo',active:false}))
+  await assertFails(getDocFromServer(doc(b,r+'/entries/alpha_live')))
 }
 for(const key of ['profile','chat_'+suffix,'site_'+suffix,'pin_42']) {
   const record=doc(a,path+'/entries/alpha_'+key)
@@ -58,7 +64,7 @@ await assertFails(deleteDoc(doc(b,entry)))
 await assertFails(setDoc(doc(a,entry),{...row,time:Date.now()-60000}))
 await assertFails(setDoc(doc(a,entry),{...row,body:'x'.repeat(20001)}))
 await assertSucceeds(deleteDoc(doc(a,entry)))
-await assertSucceeds(deleteDoc(doc(a,entry)))
+await assertFails(deleteDoc(doc(a,entry)))
 await assertSucceeds(deleteDoc(doc(b,path+'/members/bravo')))
 await assertFails(getDocs(collection(b,path+'/entries')))
 await env.withSecurityRulesDisabled(async context=>{

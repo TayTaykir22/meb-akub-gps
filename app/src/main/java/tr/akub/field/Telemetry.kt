@@ -355,7 +355,7 @@ class TrackService : Service() {
                                 (f.elapsed - old.elapsed >= 3000 && route(old.p, f.p).meters >= 3))
                     ) {
                         if (old == null)
-                            app.dao.importData(Dataset(shapes = listOf(Shape(path, listOf(f.p)))))
+                            app.sync.insert(Dataset(shapes = listOf(Shape(path, listOf(f.p)))))
                         else app.dao.append(listOf(Vertex(path.uid, f.p)))
                         previous = f
                     }

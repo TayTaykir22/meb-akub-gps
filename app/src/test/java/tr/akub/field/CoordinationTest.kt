@@ -11,17 +11,43 @@ class CoordinationTest {
     private val profile = Profile("MEB-1", "Lider", "Hazır", 70)
 
     @Test
-    fun onlyVerifiedDrillOwnerCanDelete() {
-        val op = Operation("r", "AKUB-1234", false, 100, true, OperationMode.DRILL, "uid")
-        assertTrue(op.permitsDeletion("r", "uid", 99))
-        assertFalse(op.permitsDeletion("r", "uid", 100))
-        assertFalse(op.permitsDeletion("other", "uid", 99))
-        assertFalse(op.permitsDeletion(null, "uid", 99))
-        assertFalse(op.permitsDeletion("r", null, 99))
-        assertFalse(op.copy(creator = true).permitsDeletion("r", profile.role, 99))
-        assertFalse(op.copy(joined = false).permitsDeletion("r", "uid", 99))
-        assertFalse(op.copy(mode = null).permitsDeletion("r", "uid", 99))
-        assertFalse(op.copy(mode = OperationMode.REAL).permitsDeletion("r", "uid", 99))
+    fun authorAndActiveRoomPolicy() {
+        val op =
+            Operation("r", "AKUB-1234", false, 100, true, OperationMode.DRILL, "owner", "author")
+        assertTrue(op.permitsDeletion("r", "author", "author", 99))
+        assertFalse(op.permitsDeletion("r", "author", "owner", 99))
+        assertFalse(op.permitsDeletion("r", "owner", "author", 99))
+        assertFalse(op.permitsDeletion("r", "author", null, 99))
+        assertFalse(op.permitsDeletion("r", "author", "author", 100))
+        assertFalse(op.active("other", "author", 99))
+        assertFalse(op.active("r", null, 99))
+        assertFalse(op.copy(joined = false).active("r", "author", 99))
+        assertFalse(op.copy(memberUid = null).active("r", "author", 99))
+        assertFalse(op.copy(mode = null).permitsDeletion("r", "author", "author", 99))
+        assertFalse(op.copy(mode = OperationMode.REAL).permitsDeletion("r", "author", "author", 99))
+    }
+
+    @Test
+    fun creationGate() {
+        assertTrue(validCreationCode("2494"))
+        listOf(null, "", "249", "02494", "2494 ", "2495").forEach {
+            assertFalse(validCreationCode(it))
+        }
+    }
+
+    @Test
+    fun releases() {
+        assertTrue(newerRelease("v2.10.0", "2.9.9"))
+        assertFalse(newerRelease("2.2", "2.2.0"))
+        assertFalse(newerRelease("2.1.8", "2.2.0"))
+        assertFalse(newerRelease("v3.0.0-rc1", "2.2.0"))
+        val url = "https://github.com/$RELEASE_REPO/releases/download/v2.3.1/a.apk"
+        val body =
+            """{"tag_name":"v2.3.1","body":"Yeni","assets":[{"browser_download_url":"$url"}]}"""
+        assertEquals(url, releaseInfo(body, "2.2.0")?.apk)
+        assertNull(releaseInfo(body.replace("github.com", "example.org"), "2.2.0")?.apk)
+        assertNull(releaseInfo(body, "2.3.1"))
+        assertNull(releaseInfo("invalid", "2.2.0"))
     }
 
     @Test

@@ -8,7 +8,6 @@ import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import androidx.room.withTransaction
 import java.io.File
 import java.util.UUID
 import kotlin.math.*
@@ -30,6 +29,18 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     val weather = WeatherRepository(app.ops)
     val sync = app.sync
     val sites = app.ops.sites().stateIn(scope, policy, emptyList())
+    var release by mutableStateOf<ReleaseUpdate?>(null)
+    private var checked = false
+
+    fun checkUpdates() {
+        if (checked) return
+        checked = true
+        val now = System.currentTimeMillis()
+        if (now - app.prefs.getLong("lastReleaseCheck", 0L) in 0L until 6 * 3600000L) return
+        app.prefs.edit().putLong("lastReleaseCheck", now).apply()
+        scope.launch { release = checkRelease() }
+    }
+
     var tab by mutableIntStateOf(1)
     var triageFilter by mutableStateOf<Triage?>(null)
     var statusFilter by mutableStateOf<SiteState?>(null)
@@ -45,7 +56,45 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         if (center) focus = pin.point
     }
 
+    private var drawingRoom: String? = null
+    private var editing = false
+
+    fun requireRoom(): Boolean {
+        if (sync.active()) return true
+        message(ROOM_REQUIRED)
+        return false
+    }
+
+    fun startDrawing() {
+        if (!requireRoom()) return
+        drawingRoom = sync.room.value
+        draft = emptyList()
+        drawing = true
+        tab = 1
+    }
+
+    fun vertex(point: Pos) {
+        if (!requireRoom() || !drawing || drawingRoom != sync.room.value) return
+        if (draft.size < 1000) draft = draft + point
+    }
+
+    fun edit(site: Worksite) {
+        if (!requireRoom()) return
+        if (
+            data.value.shapes.none {
+                it.path.uid == site.sector && it.path.roomId == sync.room.value
+            }
+        ) {
+            message("Çalışma alanı bu odaya ait değil")
+            return
+        }
+        editing = true
+        siteEditor = site
+    }
+
     fun editNew(point: Pos) {
+        if (!requireRoom()) return
+        editing = false
         val shape =
             data.value.shapes.firstOrNull {
                 it.path.stage != null &&
@@ -78,6 +127,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun saveSite(site: Worksite, share: Boolean) = work {
+        if (!requireRoom()) return@work
         val shape = data.value.shapes.find { it.path.uid == site.sector && it.path.stage != null }
         if (
             !site.valid() ||
@@ -94,17 +144,9 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
             message("Çalışma alanı kodu kullanımda")
             return@work
         }
-        app.db.withTransaction {
-            val original = app.ops.site(site.id)
-            require(original == null || original.sector == site.sector)
-            require(app.ops.sector(site.sector)?.roomId == sync.room.value.ifBlank { null })
-            app.ops.save(site)
-        }
-        if (
-            sync.room.value.isNotEmpty() &&
-                (share || app.ops.entry(sync.room.value, "site_" + site.id) != null)
-        )
-            sync.share(site, share)
+        val saved = sync.save(site, editing)
+        if (share || app.ops.entry(sync.room.value, "site_" + site.id) != null)
+            sync.share(saved, true)
         siteEditor = null
         focus = site.point
         tab = 1
@@ -144,6 +186,15 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
 
     init {
         scope.launch {
+            sync.room.collect {
+                if (drawingRoom != it) {
+                    drawing = false
+                    draft = emptyList()
+                }
+                siteEditor = null
+            }
+        }
+        scope.launch {
             sync.deletedSites.collect { ids ->
                 if (targetSite in ids) clearSiteLock()
                 if (siteEditor?.id in ids) siteEditor = null
@@ -162,6 +213,8 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
                 action()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: InactiveRoom) {
+                message(ROOM_REQUIRED)
             } catch (e: Exception) {
                 message("İşlem başarısız • Dosyayı, izinleri ve boş alanı kontrol edin")
             }
@@ -169,7 +222,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun save(pin: Pin) = work {
-        dao.add(pin)
+        sync.insert(Dataset(pins = listOf(pin)))
         focus = pin.point
         pending = null
         tab = 1
@@ -183,6 +236,8 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sector(name: String) {
+        if (!requireRoom() || !drawing || drawingRoom != sync.room.value) return
+        val room = sync.room.value
         val points = draft
         if (
             !sectorPattern.matches(name) ||
@@ -200,30 +255,15 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
             return
         }
         work {
-            dao.importData(
-                Dataset(
-                    shapes =
-                        listOf(
-                            Shape(
-                                Path(
-                                    name,
-                                    Stage.PENDING,
-                                    roomId = sync.room.value.ifBlank { null },
-                                ),
-                                points,
-                            )
-                        )
-                )
-            )
+            sync.insert(Dataset(shapes = listOf(Shape(Path(name, Stage.PENDING), points))), room)
             drawing = false
             draft = emptyList()
         }
     }
 
     fun stage(p: Path) = work {
-        val next = p.copy(stage = Stage.entries[(p.stage!!.ordinal + 1) % 3])
-        require(p.roomId == sync.room.value.ifBlank { null })
-        dao.update(next)
+        if (!requireRoom()) return@work
+        val next = sync.changeStage(p)
         if (p.roomId != null && app.ops.entry(p.roomId, "sector_" + p.uid) != null) {
             data.value.shapes
                 .find { it.path.uid == p.uid }
@@ -232,14 +272,17 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun delete(p: Path) = work {
-        if (p.stage == null && gps.recording.value != p.uid) dao.removeTrack(p.uid)
+        if (p.stage == null && p.roomId == sync.room.value)
+            sync.erase(DrillRemoval(p.roomId, track = p.uid))
     }
 
     fun delete(pin: Pin) = work {
-        if (sync.room.value.isNotEmpty() && app.ops.entry(sync.room.value, "pin_" + pin.id) != null)
-            sync.share(pin, false)
-        dao.remove(pin)
-        if (target == pin) target = null
+        if (
+            pin.roomId == sync.room.value &&
+                sync.erase(DrillRemoval(pin.roomId, pinId = pin.id)) &&
+                target == pin
+        )
+            target = null
     }
 
     fun track() {
@@ -253,6 +296,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
 
     fun file(uri: Uri, operation: String) {
         if (busy) return
+        val importRoom = sync.room.value
         busy = true
         work {
             try {
@@ -304,7 +348,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
                                         buf.toByteArray()
                                     }
                                 val d = Gis.read(bytes.inputStream(), app.geoid)
-                                dao.importData(d)
+                                sync.insert(d, importRoom)
                                 withContext(Dispatchers.Main) {
                                     focus =
                                         d.pins.firstOrNull()?.point

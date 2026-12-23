@@ -2,7 +2,7 @@
 
 Türkçe arayüzlü Android saha uygulaması. Kurumsal onay veya saha sertifikası yoktur. Dağıtımdan önce aşağıdaki doğrulama listesini gerçek cihazlarda tamamlayın.
 
-## Sürüm 2.0 • Saha kullanımı
+## Sürüm 2.2 • Saha kullanımı
 
 | Sekme | İşlem |
 | --- | --- |
@@ -12,6 +12,14 @@ Türkçe arayüzlü Android saha uygulaması. Kurumsal onay veya saha sertifikas
 | Hava Durumu | Güncel model verisi, 24 saatlik tahmin ve çevrimdışı son kayıt. |
 
 **Bulut bağlantısı isteğe bağlıdır.** [Firebase kurulumu, Firestore şeması, güvenlik kuralları ve kota hesabı](FIREBASE.md) ayrı belgede açıklanır. Yapılandırma olmadan oluşturulan APK yerel kipte çalışır. Veriler başka cihazlara kendiliğinden ulaşmaz. Bluetooth veya telsiz ağı kurulmaz.
+
+### Operasyon odası ve güncelleme
+
+Ekip sekmesinde oda oluştururken Tatbikat veya Gerçek Operasyon seçin ve oda oluşturma şifresini girin. Katılım için yalnızca davet kodu veya QR gerekir. İlk üyelik doğrulaması için Firebase bağlantısı gereklidir. Üyelik doğrulandıktan sonra aynı kullanıcı oda süresi içinde çevrimdışı çalışabilir.
+
+Sektör çizmek, sektör içeren dosyaları içe aktarmak ve çalışma alanı eklemek veya düzenlemek için aktif oda gerekir. Sadece tatbikatta, kendi oluşturduğunuz kayıtları silebilirsiniz. Başkasının çalışma alanını içeren sektör silinemez. Önceki sürümden gelen yazarı belirsiz kayıtlar korunur.
+
+Uygulama, operasyon dışında GitHub üzerindeki son kararlı sürümü kontrol eder. Güncelleme isteğe bağlıdır. Sürüm etiketini ve kurulum imzasını doğrulayın. Ayrıntılar [Firebase ve sürüm notlarında](FIREBASE.md) bulunur.
 
 ### Şehir sektörleri ve enkaz kaydı
 
@@ -95,5 +103,4 @@ GPX ele ve mutlak KML yükseklikleri deniz seviyesine göre yorumlanır. H = h �
 EGM96 dosyası SHA-256 `c02a6eb70a7a78efebe5adf3ade626eb75390e170bb8b3f36136a2c28f5326a0`. Çevrimiçi harita © [OpenStreetMap katkıcıları](https://www.openstreetmap.org/copyright).
 
 
-#   m e b - a k u b - g p s  
- 
+# meb-akub-gps

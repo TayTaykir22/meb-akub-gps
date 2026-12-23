@@ -70,6 +70,7 @@ fun TeamRoom(
     var name by rememberSaveable { mutableStateOf(profile.name) }
     var role by rememberSaveable { mutableStateOf(profile.role) }
     var invite by rememberSaveable { mutableStateOf("") }
+    var gate by remember(room) { mutableStateOf<OperationMode?>(null) }
     var showQr by remember { mutableStateOf(false) }
     var leave by remember { mutableStateOf(false) }
     val file =
@@ -163,15 +164,7 @@ fun TeamRoom(
                                     selectedMode = OperationMode.REAL
                                 }
                                 Btn("Yeni oda oluştur", name.isNotBlank() && selectedMode != null) {
-                                    vm.work {
-                                        repo.enter(
-                                            generateCode(),
-                                            true,
-                                            name.trim(),
-                                            role,
-                                            selectedMode,
-                                        )
-                                    }
+                                    gate = selectedMode
                                 }
                                 HorizontalDivider()
                                 Field("Operasyon kodu", invite) {
@@ -277,6 +270,47 @@ fun TeamRoom(
                 }
         }
     }
+    gate?.let { mode ->
+        var input by remember { mutableStateOf("") }
+        var error by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { gate = null },
+            title = { Title("Oda oluşturma şifresi") },
+            text = {
+                OutlinedTextField(
+                    input,
+                    {
+                        input = it
+                        error = false
+                    },
+                    singleLine = true,
+                    label = { Text("Şifre") },
+                    isError = error,
+                    supportingText = { if (error) Text("Hatalı oda oluşturma şifresi.") },
+                    visualTransformation =
+                        androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions =
+                        androidx.compose.foundation.text.KeyboardOptions(
+                            keyboardType =
+                                androidx.compose.ui.text.input.KeyboardType.NumberPassword
+                        ),
+                )
+            },
+            confirmButton = {
+                Btn("Oda oluştur") {
+                    if (!validCreationCode(input)) error = true
+                    else {
+                        val codeInput = input
+                        gate = null
+                        vm.work {
+                            repo.enter(generateCode(), true, name.trim(), role, mode, codeInput)
+                        }
+                    }
+                }
+            },
+            dismissButton = { Alt("İptal") { gate = null } },
+        )
+    }
     if (showQr)
         AlertDialog(
             { showQr = false },
@@ -299,7 +333,7 @@ fun TeamRoom(
             title = { Title("Odadan ayrılsın mı?") },
             text = {
                 Text(
-                    "Oda önbelleği ve gönderilmemiş değişiklikler silinir. Gönderilmiş mesajlar ve işaretler odada kalır. Canlı konum ve üyelik bağlantıda kaldırılır."
+                    "Oda kayıtları korunur. Bağlantı sağlandığında canlı konum paylaşımı durur ve üyelik pasif olur."
                 )
             },
             confirmButton = {

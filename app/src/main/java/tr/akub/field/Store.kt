@@ -30,6 +30,8 @@ data class Pin(
     @Embedded val point: Pos,
     val note: String = "",
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val roomId: String? = null,
+    val creatorUid: String? = null,
 )
 
 @Entity
@@ -48,6 +50,7 @@ data class Path(
     val stage: Stage? = null,
     @PrimaryKey val uid: String = UUID.randomUUID().toString(),
     val roomId: String? = null,
+    val creatorUid: String? = null,
 )
 
 @Entity(
@@ -105,10 +108,13 @@ abstract class FieldDao {
 
     @Update abstract suspend fun update(path: Path)
 
-    @Query("DELETE FROM Path WHERE uid=:id AND stage IS NULL")
-    abstract suspend fun removeTrack(id: String)
+    @Query("DELETE FROM Path WHERE uid=:id AND stage IS NULL AND roomId=:room AND creatorUid=:uid")
+    abstract suspend fun removeTrack(id: String, room: String, uid: String): Int
 
-    @Delete abstract suspend fun remove(pin: Pin)
+    @Query("DELETE FROM Pin WHERE id=:id AND roomId=:room AND creatorUid=:uid")
+    abstract suspend fun removePin(id: Long, room: String, uid: String): Int
+
+    @Query("SELECT * FROM Pin WHERE id=:id") abstract suspend fun pin(id: Long): Pin?
 
     @Transaction
     open suspend fun importData(data: Dataset) {
@@ -134,8 +140,13 @@ abstract class FieldDao {
             Entry::class,
             Pending::class,
         ],
-    version = 3,
-    autoMigrations = [AutoMigration(from = 1, to = 2), AutoMigration(from = 2, to = 3)],
+    version = 4,
+    autoMigrations =
+        [
+            AutoMigration(from = 1, to = 2),
+            AutoMigration(from = 2, to = 3),
+            AutoMigration(from = 3, to = 4),
+        ],
 )
 abstract class FieldDb : RoomDatabase() {
     abstract fun dao(): FieldDao

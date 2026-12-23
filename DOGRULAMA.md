@@ -1,4 +1,16 @@
-# AKUB 2.1 • Silme politikası doğrulaması
+# AKUB 2.2 • Oda erişimi ve kayıt yetkileri
+
+tr.akub.field • 2.2.0 (4) • Room 4
+
+- Firebase kaynaklarıyla oluşturulan debug APK imza denetiminden geçti. Android lint 21 uyarı verdi, hata bildirmedi.
+- 18 JVM testi ve çevrimdışı Android 37 emülatöründe 3 cihaz testi geçti. Kapsamda şifre karşılaştırması, sürüm sıralaması, etkin üyelik, başka yazara ait bağlı kayıtta işlemin geri alınması, işaret silme ve kalıcı kuyruk bulunur.
+- Yerel Firestore emülatöründe DRILL, REAL ve eski odalarda silme politikası, pasif üyelik ve kayıt sahipliği sınandı. KSP geçiş SQL'i örnek kayıtlarla SQLite üzerinde 1 → 2 → 3 → 4 sırasıyla çalıştırıldı.
+- Gerçek cihazlarla uçtan uca bulut eşitlemesi, ekrandan şifre girişi ve bir sonraki imzalı APK ile güncelleme henüz sınanmadı. Canlı kurallar değiştirilmedi.
+- Dağıtımdan önce iki ayrı UID ile oda oluşturun ve katılın. Uçak modunda kendi tatbikat kaydınızı silip tekrar bağlanın. Karşı cihazda değişikliği kontrol edin. Gerçek operasyonda Sil düğmesinin kullanılamadığını doğrulayın.
+
+---
+
+## AKUB 2.1 • Geçmiş sürüm notları
 
 18 Aralık 2026 • tr.akub.field • 2.1.0 (3)
 

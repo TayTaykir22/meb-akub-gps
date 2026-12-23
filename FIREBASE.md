@@ -1,14 +1,16 @@
-# MEB AKUB 2.1 • Oda kurulumu ve veri sözleşmesi
+# MEB AKUB 2.2 • Oda ve kayıt yetkileri
 
-## Tatbikat ve gerçek operasyon
+## Oda oluşturma ve üyelik
 
-Yeni oda oluştururken Tatbikat (DRILL) veya Gerçek Operasyon (REAL) seçimi zorunludur. Oda oluşturulduktan sonra sahip ve tür değiştirilemez. Profilde Lider seçmek silme yetkisi vermez. Yeni kuralları istemcilerle birlikte devreye alın. Eski sürümler yeni oda açamaz ve korumalı kayıtları eski zaman damgası biçimiyle gönderemez.
+- Tatbikat veya Gerçek Operasyon seçildikten sonra uygulama her oda oluşturma isteğinde şifre sorar. Kod ve QR ile katılma için şifre gerekmez. Şifre cihazdaki kullanıcı arayüzünü sınırlar. APK incelenebilir ve değiştirilmiş bir istemci doğrudan Firestore isteği yapabilir. Firestore kuralları şifre ekranının gösterildiğini doğrulayamaz. Kurumsal erişim için oda oluşturmayı yetkili sunucuya taşıyın veya sunucunun atadığı bir Firebase Auth özel talebini zorunlu kılın.
+- Üyelik ilk kez çevrimiçi doğrulanır. Aynı kullanıcı, oda süresi boyunca çevrimdışı çalışabilir. Süre dolduğunda, oda değiştiğinde, üyelik beklerken veya oturum kimliği eşleşmediğinde sektör çizimi, çalışma alanı ekleme ve düzenleme kapalıdır. Sektör içeren GPX/KML dosyası aynı denetimden geçer. Konum, koordinat dönüşümleri, iz ve nokta kaydı oda dışında da kullanılabilir.
+- DRILL odasında yalnızca kaydı oluşturan UID silebilir. Odayı kurmak veya profilde Lider seçmek başkasının kaydını silme yetkisi vermez. Sektörün bağlı kayıtları onaydan sonra yeniden okunur. Başka birine ait veya yazarı bilinmeyen bağlı çalışma alanı varsa işlem iptal edilir. Yerel silme ve eşitleme kuyruğu tek Room işlemindedir. Firestore işlemleri ayrı ayrı yeniden denenir. 72 saatlik oda süresi dolmadan eşitleyin.
+- REAL ve türü doğrulanamayan odalarda kalıcı silme kapalıdır. Üyelik ve profil pasif olarak işaretlenir. Paylaşım durduğunda canlı konum belgesi pasif hale gelir ve güncel koordinat gövdesi boşaltılır. Yeni REAL kayıtları için entries.expires null olur. Önceki sürümün TTL alanlarını ve yönetici temizleme işlerini ayrıca denetleyin. Kurallar belgenin silinmesini engeller. Düzenleme geçmişini saklamak için ayrıca arşivleme gerekir.
+- Room 3 → 4 geçişi yalnızca boş bırakılabilen sütunlar ekler. İlk açılışta üyeliğin doğrulanması için ağa bağlanın. Mevcut kayıtların sahibi tahmin edilmez. Yazarı belirsiz, oda dışındaki ve eski kayıtlar silmeye kapalıdır. Önceki sürümün doğrulanmamış silme talepleri buluta gönderilmez. Eski sürümde çevrimdışı oluşturulup henüz doğrulanmayan yeni odalar için şifreyle tekrar oda oluşturun.
 
-- Sadece etkin DRILL odasının doğrulanmış sahibi sektör ve çalışma alanı silebilir. İlk başarılı sunucu doğrulamasından sonra aynı Firebase oturumu ile çevrimdışı silme mümkündür. Uygulamayı kaldırmak veya verilerini temizlemek anonim kimliği kaybettirebilir.
-- Sektörler oluşturulurken etkin odaya bağlanır. Room 2 → 3 geçişi üç boş bırakılabilir sütun ekler. Önceki kayıtlar, içe aktarılan sektörler ve oda dışında çizilen alanlar bir odaya otomatik atanmaz. Eski odalarda tür yoksa silme kapalıdır.
-- Bağlı kayıt listesi onay sırasında yeniden kontrol edilir. Alt kayıtlar, ardından sektör ve eşitleme kuyruğu tek Room işlemiyle güncellenir. Bulut işlemleri ayrı ayrı tekrar denenir. Ağ bağlantısını 72 saatlik süre dolmadan geri getirin. Süresi dolan odada eşitleme yapılamaz. Silme eşitlenene kadar odadan ayrılmayın.
-- Paylaşılan kayıtların silinmesi diğer üyelerin cihazlarındaki özel asılları silmez. Yeni veya eşitlenmemiş kayıtlar için cihazları tekrar kontrol edin. Paylaşım sırasında sektör ve çalışma alanı ayrı ayrı seçilir. Sunucu, JSON içindeki bağlantıları denetlemez.
-- Gerçek operasyon ve türü bilinmeyen odalarda yeni sektör ve çalışma alanlarının expires alanı null olur. Önceden kaydedilmiş zaman damgalarını ve mevcut TTL politikalarını ayrıca denetleyin. İstemci kuralları yetkili yönetici işlemlerini engellemez.
+## GitHub güncellemesi
+
+ReleaseUpdates.kt içindeki RELEASE_REPO değerini kullanır. GitHub sürüm etiketi v2.2.0 gibi sayı içermelidir. Sürüm adına veya APK dosya adına göre sıralama yapılmaz. Tek bir APK varsa tarayıcıya güvenli GitHub bağlantısı gönderilir. Birden fazla seçenek olduğunda sürüm sayfası açılır. Otomatik kurulum yoktur. Güncellemeleri aynı paket kimliği, daha yüksek versionCode ve uyumlu imzayla yayımlayın. Uygulama saha çalışmasını bölmemek için etkin odada veya iz kaydı sırasında pencere göstermez. Ağ ve kota hataları sessizce geçilir.
 
 ## Devreye alma
 
@@ -23,15 +25,15 @@ Yeni oda oluştururken Tatbikat (DRILL) veya Gerçek Operasyon (REAL) seçimi zo
 
 Oda anahtarı, büyük harfe dönüştürülmüş davet kodunun UTF-8 baytlarının SHA-256 özetidir. Yeni davetlerde AKUB- önekinden sonra güvenli rastgele üretilen 12 karakter kullanılır. Dört haneli eski biçim girişte kabul edilir. Kısa kodlar kolay tahmin edilebilir. Kodu veya özetini bilen, oturum açmış bir istemci kendi üyeliğini oluşturabilir. Bu nedenle kodu ve oda yolunu gizli tutun. Ekran görüntüsü, QR veya pano paylaşımı erişim verebilir.
 
-[Firestore kuralları](https://firebase.google.com/docs/firestore/security/rules-conditions) oda listesini kapatır, yalnızca kendi üyelik belgesine yazmayı ve etkin oda üyelerinin içerik okumasını sağlar. Kayıt oluşturma ve güncelleme yazan UID ile sınırlıdır. Tatbikat odası sahibi diğer üyelerin paylaştığı sektör ve çalışma alanlarını da silebilir. Profildeki Lider ve benzeri roller kullanıcının beyanıdır. Yönetici kimliği, resmî görev yetkisi veya kurtarma yeterliliği doğrulanmaz. Üye tarafından gönderilen bilgileri komuta kanalıyla doğrulayın. Gövde JSON biçiminde metindir. Kurallar zarfı ve boyutu denetler, istemci alanların geçerliliğini ayrıca denetler. Uçtan uca şifreleme yoktur.
+[Firestore kuralları](https://firebase.google.com/docs/firestore/security/rules-conditions) oda listesini kapatır, yalnızca kendi üyelik belgesine yazmayı ve etkin oda üyelerinin içerik okumasını sağlar. Kayıt oluşturma ve güncelleme yazan UID ile sınırlıdır. Silme yalnızca tatbikatta kaydın kendi yazarına açıktır. Profildeki Lider ve benzeri roller kullanıcının beyanıdır. Yönetici kimliği, resmî görev yetkisi veya kurtarma yeterliliği doğrulanmaz. Üye tarafından gönderilen bilgileri komuta kanalıyla doğrulayın. Gövde JSON biçiminde metindir. Kurallar zarfı ve boyutu denetler, istemci alanların geçerliliğini ayrıca denetler. Uçtan uca şifreleme yoktur.
 
 ## Firestore şeması
 
 | Yol | Alanlar ve anlamları |
 | --- | --- |
 | `rooms/{sha256}` | `owner` oluşturucu UID, `mode` DRILL veya REAL, `expires` Firestore Timestamp. Süre istemcide oluşturma anından itibaren 72 saat. Oda üst belgesi değiştirilemez. |
-| `rooms/{sha256}/members/{uid}` | `uid` üyenin Firebase Auth kimliği. Kullanıcı kendi üyeliğini ekleyebilir ve kaldırabilir. |
-| `rooms/{sha256}/entries/{uid}_{key}` | `owner`, `kind`, `body`, `time` (Unix ms), `updated` (sunucu zamanı), `expires` (korumalı sektör ve çalışma alanlarında null, diğerlerinde oda bitiş zamanı). En fazla 20.000 karakter. |
+| `rooms/{sha256}/members/{uid}` | `uid` üyenin Firebase Auth kimliği. Kullanıcı kendi üyeliğini etkinleştirebilir veya pasif hale getirebilir (active). |
+| `rooms/{sha256}/entries/{uid}_{key}` | `owner`, `kind`, `body`, `time` (Unix ms), `updated` (sunucu zamanı), `active`, `expires` (DRILL için oda bitiş zamanı, diğerlerinde null). En fazla 20.000 karakter. |
 
 `key` değerleri `profile`, `live`, `chat_UUID`, `pin_sayı`, `sector_UUID` ve `site_UUID` biçimindedir. `body`, Coordination.kt içindeki Packet nesnesidir. Profilde ad, rol, durum ve pil yüzdesi bulunur. Canlı iletide `location.point` içindeki `lat`, `lon`, `h` (WGS84 metre), `time` ile `bearing` (hareket yönü), `accuracy` ve `battery` bulunur. Bilinmeyen ölçümler boş bırakılır. Sohbet konumu yalnızca kullanıcı ilgili kutuyu işaretlediğinde eklenir. Paylaşılan çalışma alanı kodu, nokta ve değerlendirme bilgileri gönderilir. Sektör poligonu ayrıca paylaşılabilir.
 
@@ -42,8 +44,8 @@ Firebase Console içinde doğru projeyi ve veritabanını seçin. Firestore → 
 ## Çevrimdışı davranış ve kapasite
 
 - Room Entry tablosu yerel görünümü, Pending tablosu gönderim sırasını saklar. Kimlik ve sürüm eşleşmeden kuyruk satırı kaldırılmaz. Durum ve işaret için son değişiklik korunur, ayrı sohbet iletilerinin her birine yeni kimlik verilir. Doğrulanmış ağ geri geldiğinde NetworkCallback ve ağ kısıtlı WorkManager işi kuyruğu işler.
-- Canlı konum akışı yalnızca kullanıcı tarafından başlatılan ön plan hizmetinde açılır. Her 15 saniyede veya son başarılı gönderimden 10 metreden fazla uzaklaşıldığında yeni ölçüm gönderilebilir. Bağlantı kesilince geçmiş koordinatlar kuyruğa alınmaz. Paylaşım durdurulduğunda son konum silme isteği sıraya alınır. Cihaz kapanır veya uygulama zorla durdurulursa son nokta yeniden açılışa, geri çekmeye veya süre sonuna kadar sunucuda kalabilir. Başka cihazların çevrimdışı kopyaları anında silinemez.
-- Ayrılma yerel oda içeriğini ve gönderilmemiş işlemleri kaldırır. Daha önce gönderilen kalıcı işaretleri gerekiyorsa ayrılmadan önce geri çekin. Sohbet geçmişi oda süresince kalır. Süre dolunca kurallar bulut erişimini engeller. Saklanan veriler ayrıca temizlenmelidir.
+- Canlı konum akışı yalnızca kullanıcı tarafından başlatılan ön plan hizmetinde açılır. Her 15 saniyede veya son başarılı gönderimden 10 metreden fazla uzaklaşıldığında yeni ölçüm gönderilebilir. Bağlantı kesilince geçmiş koordinatlar kuyruğa alınmaz. Paylaşım durdurulduğunda canlı konumu pasifleştirme isteği sıraya alınır. Cihaz kapanır veya uygulama zorla durdurulursa son nokta yeniden açılışa, geri çekmeye veya süre sonuna kadar sunucuda kalabilir. Başka cihazların çevrimdışı kopyaları anında silinemez.
+- Ayrılma doğrulanmış odanın saklanan kayıtlarını korur. Sıradaki işlemler üyelik pasifleştirilmeden önce gönderilir. Süre dolunca kurallar bulut erişimini engeller.
 - [TTL yapılandırmasını](https://firebase.google.com/docs/firestore/ttl) eski verileri ve saklama gereksinimlerini incelemeden etkinleştirmeyin. Üst oda belgesini koruyun ve davet kodlarını tekrar kullanmayın.
 - [Firestore kotalarını](https://firebase.google.com/docs/firestore/quotas) takip edin. Sabit konumda kesintisiz 15 saniye aralıkla tek kişi günde yaklaşık 5.760 yazma üretir. Dört kişinin bu hızda bir günlük kullanımı 23.040 yazmadır. Bu sayı günlük 20.000 ücretsiz yazmayı aşar. Hareket, dinleyici sayısı ve kuralların okuma maliyeti kullanımı artırabilir. Ücretsiz kotada kalma garantisi yoktur.
 

@@ -13,8 +13,8 @@ android {
         applicationId = "tr.akub.field"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "2.2.0"
         val config = file("google-services.json")
         if (config.exists()) {
             val json = JsonSlurper().parse(config) as Map<*, *>
@@ -29,7 +29,7 @@ android {
         }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
