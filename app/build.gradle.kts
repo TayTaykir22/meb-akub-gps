@@ -13,8 +13,8 @@ android {
         applicationId = "tr.akub.field"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "2.2.0"
+        versionCode = 5
+        versionName = "2.3.0"
         val config = file("google-services.json")
         if (config.exists()) {
             val json = JsonSlurper().parse(config) as Map<*, *>
@@ -43,6 +43,7 @@ dependencies {
     implementation("com.google.firebase:firebase-firestore")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.2")
     implementation("androidx.work:work-runtime-ktx:2.10.2")
+    implementation("com.squareup.okhttp3:okhttp:3.14.9")
     implementation("com.squareup.retrofit2:converter-gson:2.11.0")
     implementation("com.google.code.gson:gson:2.12.1")
     implementation(platform("androidx.compose:compose-bom:2025.06.01"))

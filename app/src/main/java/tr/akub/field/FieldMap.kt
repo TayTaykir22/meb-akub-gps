@@ -1,11 +1,13 @@
 package tr.akub.field
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -16,6 +18,7 @@ import org.osmdroid.events.MapEventsReceiver
 import org.osmdroid.tileprovider.modules.OfflineTileProvider
 import org.osmdroid.tileprovider.tilesource.*
 import org.osmdroid.tileprovider.util.SimpleRegisterReceiver
+import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
@@ -39,6 +42,9 @@ fun FieldMap(
     crew: List<Crew>,
     shared: List<DisplayEntry>,
     now: Long,
+    selected: Pin?,
+    heading: Double?,
+    online: Boolean,
 ) {
     val c = LocalContext.current
     val pack = vm.pack.takeIf { vm.local }
@@ -125,10 +131,76 @@ fun FieldMap(
             vm.focus = null
         }
     }
+    val full = vm.fullMap
+    val plan = vm.trip
+    val direct = plan?.phase == RoutePhase.DIRECT
+    val routePoints =
+        remember(plan, if (direct) fix?.p else null, if (direct) selected?.point else null) {
+            plan?.road?.points
+                ?: if (direct && fix != null && selected != null) directLine(fix.p, selected.point)
+                else emptyList()
+        }
+    // Update the route independently of the expensive marker and polygon rebuilds.
+    val strokes =
+        remember(map) {
+            listOf(9f to Ink, 5f to Mint).map { (width, color) ->
+                Polyline(map).apply {
+                    outlinePaint.color = color.toArgb()
+                    outlinePaint.strokeWidth = width * c.resources.displayMetrics.density
+                    outlinePaint.strokeJoin = android.graphics.Paint.Join.ROUND
+                    outlinePaint.strokeCap = android.graphics.Paint.Cap.ROUND
+                    setOnClickListener { _, _, _ -> false }
+                    isEnabled = false
+                }
+            }
+        }
+    LaunchedEffect(map, routePoints, direct) {
+        strokes.forEachIndexed { index, stroke ->
+            stroke.isEnabled = routePoints.size >= 2
+            if (stroke.isEnabled) {
+                stroke.setPoints(routePoints.map { it.geo() })
+                if (index == 1) stroke.outlinePaint.color = (if (direct) Amber else Mint).toArgb()
+                val unit = c.resources.displayMetrics.density
+                stroke.outlinePaint.pathEffect =
+                    if (direct)
+                        android.graphics.DashPathEffect(floatArrayOf(12 * unit, 9 * unit), 0f)
+                    else null
+            }
+        }
+        map.invalidate()
+    }
+    // Fit once per route. Live fixes should never undo a manual pan.
+    LaunchedEffect(map, plan, routePoints.isNotEmpty()) {
+        if (routePoints.size < 2) return@LaunchedEffect
+        autoCenter = false
+        withFrameNanos {}
+        val pts = (routePoints + listOfNotNull(fix?.p, selected?.point)).map { it.geo() }
+        val bounds = BoundingBox.fromGeoPoints(pts)
+        val padding =
+            minOf(
+                (100 * c.resources.displayMetrics.density).toInt(),
+                minOf(map.height, map.width) / 3,
+            )
+        if (bounds.latitudeSpan < 0.00001 && bounds.longitudeSpanWithDateLine < 0.00001) {
+            map.controller.setCenter(pts.first())
+            map.controller.setZoom(18.0)
+        } else if (padding > 0) map.zoomToBoundingBox(bounds, true, padding, 18.0, 450L)
+    }
     val visible = sites.filter(vm::visible)
     val markers = crew.mapNotNull { person -> person.marker(now)?.let { person.owner to it } }
     val staleSms = members.filter { stale(it.point.time, now) }.map { it.id }.toSet()
-    LaunchedEffect(map, data, members, vm.draft, vm.drawing, visible, markers, shared, staleSms) {
+    LaunchedEffect(
+        map,
+        data,
+        members,
+        vm.draft,
+        vm.drawing,
+        visible,
+        markers,
+        shared,
+        staleSms,
+        plan,
+    ) {
         val overlays = map.overlays
         if (overlays.size > 2) overlays.subList(2, overlays.size).clear()
         fun line(pts: List<Pos>, color: Int, fill: Boolean) {
@@ -164,6 +236,7 @@ fun FieldMap(
             )
         }
         line(vm.draft, Amber.toArgb(), true)
+        overlays.addAll(strokes)
         fun mark(
             pos: Pos,
             text: String,
@@ -172,6 +245,7 @@ fun FieldMap(
             owner: String? = null,
             site: Worksite? = null,
             dim: Boolean = false,
+            sharedKey: String? = null,
         ) {
             overlays.add(
                 Marker(map).apply {
@@ -203,7 +277,7 @@ fun FieldMap(
                     setAnchor(0.5f, 0.5f)
                     setOnMarkerClickListener { _, _ ->
                         if (pin != null && !vm.drawing) {
-                            vm.lock(pin, owner, site?.id, false)
+                            vm.detail = Destination(pin, owner, site?.id, sharedKey)
                             true
                         } else false
                     }
@@ -230,10 +304,24 @@ fun FieldMap(
             }
         shared
             .filter { it.row.kind == "pin" }
-            .mapNotNull { it.packet.pin }
-            .forEach { p ->
-                mark(p.point, "◆ " + p.name.take(18), p.kind.color.toInt(), p.copy(id = 0))
+            .forEach { entry ->
+                val p = entry.packet.pin ?: return@forEach
+                mark(
+                    p.point,
+                    "◆ " + p.name.take(18),
+                    p.kind.color.toInt(),
+                    p.copy(id = 0),
+                    sharedKey = entry.row.key,
+                )
             }
+        if (
+            plan != null &&
+                vm.targetSite == null &&
+                vm.targetOwner == null &&
+                vm.targetSharedKey == null
+        ) {
+            vm.target?.takeIf { it.id == 0L }?.let { mark(it.point, "⚑", Amber.toArgb(), it) }
+        }
         visible.forEach { s ->
             mark(s.point, "${s.code}  •  ${s.triage}", s.triage.color.toInt(), s.pin(), site = s)
         }
@@ -263,90 +351,135 @@ fun FieldMap(
         map.invalidate()
     }
     Column {
-        Actions {
-            if (!vm.drawing) {
-                Btn("Koordinatlar") { vm.tab = 0 }
-                Alt("Sektör çiz") { vm.startDrawing() }
-                Alt("Veri") { vm.tab = 4 }
-                Alt("Koordinat gir") { manual = true }
-            } else {
-                Btn("Kaydet", vm.draft.size >= 3) { if (vm.requireRoom()) saving = true }
-                Alt("Koordinat gir") { manual = true }
-                Alt("Geri al") { vm.draft = vm.draft.dropLast(1) }
-                Alt("İptal") {
-                    vm.drawing = false
-                    vm.draft = emptyList()
+        AnimatedVisibility(visible = !full) {
+            Column {
+                Actions {
+                    if (!vm.drawing) {
+                        Btn("Koordinatlar") { vm.tab = 0 }
+                        Alt("Sektör çiz") { vm.startDrawing() }
+                        Alt("Veri") { vm.tab = 4 }
+                        Alt("Koordinat gir") { manual = true }
+                    } else {
+                        Btn("Kaydet", vm.draft.size >= 3) { if (vm.requireRoom()) saving = true }
+                        Alt("Koordinat gir") { manual = true }
+                        Alt("Geri al") { vm.draft = vm.draft.dropLast(1) }
+                        Alt("İptal") {
+                            vm.drawing = false
+                            vm.draft = emptyList()
+                        }
+                    }
                 }
-            }
-        }
-        if (sites.isNotEmpty() && !vm.drawing) SiteFilters(vm)
-        if (vm.drawing)
-            Label(
-                if (vm.draft.size >= 3) measure(vm.draft)
-                else "En az üç köşe seçin • ${vm.draft.size} nokta",
-                Amber,
-            )
-        else if (fix == null) Label("İşaret veya çalışma alanı için haritaya dokunun")
-        else if (
-            vm.target == null &&
-                androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp >= 600
-        ) {
-            val g = remember(fix.p) { grid(fix.p) }
-            Column(
-                Modifier.fillMaxWidth()
-                    .background(Panel)
-                    .padding(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                listOf("DD" to dd(fix.p), "DMS" to dms(fix.p), "UTM" to g?.utm, "MGRS" to g?.mgrs)
-                    .forEach { (type, value) ->
-                        if (value != null)
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    type,
-                                    Modifier.width(46.dp),
-                                    color = Dim,
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                                Text(
-                                    value,
-                                    Modifier.weight(1f).clickable { c.copyText(value) },
-                                    color =
-                                        if (type == "DD") Amber
-                                        else androidx.compose.ui.graphics.Color.White,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                )
-                                Text(
-                                    "SMS",
-                                    Modifier.clickable { c.sms("$type • $value") }.padding(4.dp),
-                                    color = Mint,
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
+                if (sites.isNotEmpty() && !vm.drawing) SiteFilters(vm)
+                if (vm.drawing)
+                    Label(
+                        if (vm.draft.size >= 3) measure(vm.draft)
+                        else "En az üç köşe seçin • ${vm.draft.size} nokta",
+                        Amber,
+                    )
+                else if (fix == null) Label("İşaret veya çalışma alanı için haritaya dokunun")
+                else if (
+                    vm.target == null &&
+                        androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp >=
+                            600
+                ) {
+                    val g = remember(fix.p) { grid(fix.p) }
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .background(Panel)
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        listOf(
+                                "DD" to dd(fix.p),
+                                "DMS" to dms(fix.p),
+                                "UTM" to g?.utm,
+                                "MGRS" to g?.mgrs,
+                            )
+                            .forEach { (type, value) ->
+                                if (value != null)
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            type,
+                                            Modifier.width(46.dp),
+                                            color = Dim,
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                        Text(
+                                            value,
+                                            Modifier.weight(1f).clickable { c.copyText(value) },
+                                            color =
+                                                if (type == "DD") Amber
+                                                else androidx.compose.ui.graphics.Color.White,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily =
+                                                androidx.compose.ui.text.font.FontFamily.Monospace,
+                                        )
+                                        Text(
+                                            "SMS",
+                                            Modifier.clickable { c.sms("$type • $value") }
+                                                .padding(4.dp),
+                                            color = Mint,
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
                             }
                     }
+                } else Label(dd(fix.p) + "  ±" + (fix.accuracy?.toDouble()?.f() ?: "—") + " m")
             }
-        } else Label(dd(fix.p) + "  ±" + (fix.accuracy?.toDouble()?.f() ?: "—") + " m")
+        }
         Box(Modifier.fillMaxWidth().weight(1f).clipToBounds()) {
             key(map) {
                 AndroidView(factory = { map }, modifier = Modifier.fillMaxSize().clipToBounds())
             }
+            val safe =
+                if (full) Modifier.windowInsetsPadding(WindowInsets.safeDrawing) else Modifier
             Column(
-                Modifier.align(Alignment.TopEnd).padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                Modifier.align(Alignment.TopEnd)
+                    .then(safe)
+                    .padding(10.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Btn("+") { map.controller.zoomIn() }
-                Btn("−") { map.controller.zoomOut() }
-                Btn("K") { map.mapOrientation = 0f }
-                Btn("◎", fix != null) {
-                    map.controller.animateTo(fix!!.p.geo())
-                    if (map.zoomLevelDouble < 12) map.controller.setZoom(16.0)
+                MapControls(vm) {
+                    if (fix == null) c.toast("Güncel konum bekleniyor")
+                    else {
+                        map.controller.animateTo(fix.p.geo())
+                        if (map.zoomLevelDouble < 12) map.controller.setZoom(16.0)
+                    }
+                }
+                if (!full) {
+                    MapButton("Yakınlaştır", { map.controller.zoomIn() }) { Text("+") }
+                    MapButton("Uzaklaştır", { map.controller.zoomOut() }) { Text("−") }
+                    MapButton("Kuzeyi yukarı al", { map.mapOrientation = 0f }) { Text("K") }
+                }
+            }
+            if ((full || plan != null) && selected != null) {
+                RoutePill(
+                    vm,
+                    selected,
+                    fix,
+                    heading,
+                    Modifier.align(Alignment.BottomCenter)
+                        .then(safe)
+                        .padding(start = 10.dp, end = 68.dp, bottom = 32.dp)
+                        .fillMaxWidth(),
+                )
+            } else if (full && vm.target != null) {
+                TextButton(
+                    { vm.clearSiteLock() },
+                    Modifier.align(Alignment.BottomCenter)
+                        .then(safe)
+                        .padding(bottom = 32.dp)
+                        .background(Ink),
+                ) {
+                    Text("Hedef artık paylaşılmıyor • Kapat")
                 }
             }
             LabelOnMap(
-                if (pack == null) "© OpenStreetMap katkıcıları • Önbellek / ağ"
+                if (plan?.road != null) "© OpenStreetMap katkıcıları • OSRM / FOSSGIS"
+                else if (pack == null) "© OpenStreetMap katkıcıları • Önbellek / ağ"
                 else "Yerel arşiv • Çevrimdışı"
             )
         }
@@ -388,7 +521,10 @@ fun FieldMap(
 fun BoxScope.LabelOnMap(s: String) {
     Text(
         s,
-        Modifier.align(Alignment.BottomStart).background(Ink.copy(alpha = 0.88f)).padding(6.dp),
+        Modifier.align(Alignment.BottomStart)
+            .windowInsetsPadding(WindowInsets.displayCutout)
+            .background(Ink.copy(alpha = 0.88f))
+            .padding(6.dp),
         color = Dim,
         style = MaterialTheme.typography.labelSmall,
     )
@@ -424,18 +560,25 @@ fun CoordinateDialog(close: () -> Unit, save: (Pos) -> Unit) {
 }
 
 @Composable
-fun PinDialog(vm: FieldModel, p: Pos) {
+fun PinDialog(vm: FieldModel, p: Pos, fix: Fix?, online: Boolean) {
     var kind by remember { mutableStateOf(Kind.INCIDENT) }
     var name by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     val close = { vm.pending = null }
     AlertDialog(
         close,
-        title = { Title("İşaret ekle") },
+        title = { Title("Seçilen konum") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 Label(dd(p))
                 Label("WGS 84 • ${p.h?.let { it.f()+" m" }?:"Yükseklik bilinmiyor"}")
+                DirectionActions(
+                    vm,
+                    Destination(Pin(name.trim().ifEmpty { "Seçilen konum" }, kind, p, note)),
+                    fix,
+                    online,
+                )
+                HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 Btn("Çalışma alanı ekle") { vm.editNew(p) }
                 Kind.entries
                     .filter { it != Kind.TEAM }

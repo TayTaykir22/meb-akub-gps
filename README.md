@@ -2,7 +2,7 @@
 
 Türkçe arayüzlü Android saha uygulaması. Kurumsal onay veya saha sertifikası yoktur. Dağıtımdan önce aşağıdaki doğrulama listesini gerçek cihazlarda tamamlayın.
 
-## Sürüm 2.2 • Saha kullanımı
+## Sürüm 2.3 • Saha kullanımı
 
 | Sekme | İşlem |
 | --- | --- |
@@ -12,6 +12,14 @@ Türkçe arayüzlü Android saha uygulaması. Kurumsal onay veya saha sertifikas
 | Hava Durumu | Güncel model verisi, 24 saatlik tahmin ve çevrimdışı son kayıt. |
 
 **Bulut bağlantısı isteğe bağlıdır.** [Firebase kurulumu, Firestore şeması, güvenlik kuralları ve kota hesabı](FIREBASE.md) ayrı belgede açıklanır. Yapılandırma olmadan oluşturulan APK yerel kipte çalışır. Veriler başka cihazlara kendiliğinden ulaşmaz. Bluetooth veya telsiz ağı kurulmaz.
+
+### Tam ekran harita ve yol tarifi
+
+- Sağ üstteki köşe simgesi tam ekranı açar. Aynı düğmeyle veya Android Geri tuşuyla çıkın. Konum simgesi güncel konuma döner. Tam ekrandan çıkmak rotayı kapatmaz.
+- Haritada bir ekip üyesine, işarete, çalışma alanına veya boş bir noktaya dokunun. **Hedef** yalnızca pusula kilidini açar. **Yol Tarifi** için **Araç** veya **Yaya** seçebilirsiniz. **Haritalarda Aç** hedef koordinatını ve adını Android üzerinden bir harita uygulamasına iletir. Sesli yönlendirmeyi o uygulamada başlatın.
+- Çevrimiçi yol isteği, başlangıç ve hedef koordinatlarını üçüncü taraf OSRM sunucusuna gönderir. Hassas konumlarda kurumun veri paylaşım kurallarını gözetin. Yeşil çizgi, sorgu anındaki yol ve süre tahminidir. Yolun açık veya güvenli olduğunu göstermez. Haritadaki kuş uçuşu mesafesi, gerçek kuzeye göre yön ve yükseklik farkı güncel konumla değişir.
+- Çevrimdışı veya servis hatasında kesikli sarı çizgi doğrudan WGS84 yönünü gösterir. Engel veya geçilebilirlik hesabı içermez. Güncel konum alınana kadar çizgi bekler. Hedef 30 metreden fazla yer değiştirirse eski yol tahmini yerine doğrudan yön gösterilir. Yeniden yol tarifi için hedefe tekrar dokunun. **Rotayı Kapat** çizgiyi ve hedef kilidini kaldırır.
+- [OSRM deneme hizmeti](https://github.com/Project-OSRM/osrm-backend/wiki/Demo-server) kesintisiz hizmet garantisi vermez. İstekler yalnızca kullanıcı eylemiyle başlatılır ve aralarında en az 1,1 saniye bırakılır. Geniş çaplı kullanım için kurumun yönlendirme altyapısını planlayın.
 
 ### Operasyon odası ve güncelleme
 

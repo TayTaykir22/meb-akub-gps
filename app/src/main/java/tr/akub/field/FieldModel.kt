@@ -41,6 +41,70 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         scope.launch { release = checkRelease() }
     }
 
+    var fullMap by mutableStateOf(false)
+    var detail by mutableStateOf<Destination?>(null)
+    var targetSharedKey by mutableStateOf<String?>(null)
+        private set
+
+    var trip by mutableStateOf<Trip?>(null)
+        private set
+
+    private var request: Job? = null
+
+    private fun stopRoute() {
+        request?.cancel()
+        request = null
+        trip = null
+    }
+
+    fun selectDestination(d: Destination) {
+        detail = null
+        pending = null
+        lock(d.pin, d.owner, d.site, false)
+        targetSharedKey = d.sharedKey
+    }
+
+    fun directions(d: Destination, mode: TravelMode, origin: Pos?, online: Boolean) {
+        selectDestination(d)
+        trip = Trip(mode, d.pin.point, RoutePhase.WAITING)
+        if (!online) direct(OFFLINE_ROUTE) else if (origin != null) fetchRoad(origin, d.pin.point)
+    }
+
+    private fun direct(reason: String) {
+        val current = trip ?: return
+        request?.cancel()
+        trip = current.copy(phase = RoutePhase.DIRECT, road = null, reason = reason)
+        message(reason)
+    }
+
+    fun updateRoute(origin: Pos?, end: Pos, online: Boolean) {
+        val current = trip ?: return
+        if (current.phase == RoutePhase.DIRECT) return
+        if (current.phase == RoutePhase.WAITING) {
+            if (!online) direct(OFFLINE_ROUTE) else if (origin != null) fetchRoad(origin, end)
+        } else if (route(current.end, end).meters > 30) {
+            direct("Hedef yer değiştirdi • Kuş uçuşu rota gösteriliyor")
+        } else if (current.phase == RoutePhase.LOADING && !online) direct(OFFLINE_ROUTE)
+    }
+
+    private fun fetchRoad(start: Pos, end: Pos) {
+        val loading = trip?.copy(phase = RoutePhase.LOADING, end = end) ?: return
+        trip = loading
+        request =
+            scope.launch {
+                try {
+                    val road = OsrmClient.road(loading.mode, start, end)
+                    ensureActive()
+                    if (trip === loading) trip = loading.copy(phase = RoutePhase.ROAD, road = road)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (trip === loading)
+                        direct(if (sync.online.value) FAILED_ROUTE else OFFLINE_ROUTE)
+                }
+            }
+    }
+
     var tab by mutableIntStateOf(1)
     var triageFilter by mutableStateOf<Triage?>(null)
     var statusFilter by mutableStateOf<SiteState?>(null)
@@ -49,6 +113,8 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     var targetSite by mutableStateOf<String?>(null)
 
     fun lock(pin: Pin, owner: String? = null, site: String? = null, center: Boolean = true) {
+        stopRoute()
+        targetSharedKey = null
         targetOwner = owner
         targetSite = site
         target = pin
@@ -67,6 +133,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
 
     fun startDrawing() {
         if (!requireRoom()) return
+        fullMap = false
         drawingRoom = sync.room.value
         draft = emptyList()
         drawing = true
@@ -179,6 +246,8 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     var local by mutableStateOf(pack != null)
 
     fun clearSiteLock() {
+        stopRoute()
+        targetSharedKey = null
         target = null
         targetSite = null
         targetOwner = null
@@ -282,7 +351,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
                 sync.erase(DrillRemoval(pin.roomId, pinId = pin.id)) &&
                 target == pin
         )
-            target = null
+            clearSiteLock()
     }
 
     fun track() {

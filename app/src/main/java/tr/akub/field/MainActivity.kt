@@ -12,6 +12,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.*
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts.*
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -202,10 +203,14 @@ fun Console(vm: FieldModel) {
     val sites by vm.sites.collectAsStateWithLifecycle()
     val room by vm.sync.room.collectAsStateWithLifecycle()
     val networkAvailable by vm.sync.online.collectAsStateWithLifecycle()
+    val full = vm.fullMap && vm.tab == 1
+    ImmersiveMap(full)
     UpdatePrompt(
         vm,
         networkAvailable,
         room.isEmpty() &&
+            !full &&
+            vm.detail == null &&
             tracking == null &&
             vm.tab == 1 &&
             !vm.drawing &&
@@ -236,8 +241,8 @@ fun Console(vm: FieldModel) {
     }
     val names = listOf("Harita", "Sektörler", "Ekip", "Hava Durumu")
     val tabs = listOf(1, 2, 3, 5)
-    BackHandler(vm.tab != 1 || vm.target != null) {
-        if (vm.tab != 1) vm.tab = 1 else vm.target = null
+    BackHandler(full || vm.tab != 1 || vm.target != null) {
+        if (full) vm.fullMap = false else if (vm.tab != 1) vm.tab = 1 else vm.clearSiteLock()
     }
     val icons =
         listOf(
@@ -246,102 +251,137 @@ fun Console(vm: FieldModel) {
             Icons.Default.Person,
             Icons.Default.Star,
         )
+    val selected =
+        vm.target?.let { lock ->
+            when {
+                vm.targetOwner != null -> crew.find { it.owner == vm.targetOwner }?.marker(now)
+                vm.targetSite != null -> allSites.find { it.id == vm.targetSite }?.pin()
+                vm.targetSharedKey != null ->
+                    shared.find { it.row.key == vm.targetSharedKey }?.packet?.pin
+                lock.id < 0 -> members.find { it.name == lock.name }
+                else -> lock
+            }
+        }
+    LaunchedEffect(selected, f, networkAvailable, vm.trip?.phase) {
+        if (selected != null) vm.updateRoute(f?.p, selected.point, networkAvailable)
+        else if (vm.target != null && vm.trip != null) {
+            vm.clearSiteLock()
+            vm.message("Hedef artık paylaşılmıyor • Rota kapatıldı")
+        }
+    }
     Scaffold(
+        contentWindowInsets =
+            if (full) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         containerColor = Ink,
         bottomBar = {
-            NavigationBar(containerColor = Panel, tonalElevation = 0.dp) {
-                names.forEachIndexed { i, s ->
-                    NavigationBarItem(
-                        tabs[i] == vm.tab || (vm.tab in listOf(0, 4) && i == 0),
-                        { vm.tab = tabs[i] },
-                        icon = { if (i == 3) WeatherIcon() else Icon(icons[i], null) },
-                        label = { Text(s, maxLines = 2, fontSize = 11.sp) },
-                    )
+            AnimatedVisibility(visible = !full) {
+                NavigationBar(containerColor = Panel, tonalElevation = 0.dp) {
+                    names.forEachIndexed { i, s ->
+                        NavigationBarItem(
+                            tabs[i] == vm.tab || (vm.tab in listOf(0, 4) && i == 0),
+                            { vm.tab = tabs[i] },
+                            icon = { if (i == 3) WeatherIcon() else Icon(icons[i], null) },
+                            label = { Text(s, maxLines = 2, fontSize = 11.sp) },
+                        )
+                    }
                 }
             }
         },
     ) { inset ->
         Column(Modifier.padding(inset).fillMaxSize()) {
-            if (room.isNotBlank()) ModeBadge(vm.sync, room)
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Image(
-                    androidx.compose.ui.res.painterResource(R.drawable.emblem),
-                    null,
-                    Modifier.size(48.dp).clip(CircleShape),
-                )
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "MEB AKUB",
-                        letterSpacing = 2.sp,
-                        fontWeight = FontWeight.Black,
-                        fontSize = 18.sp,
-                    )
-                    Label(
-                        when {
-                            f == null -> "Konum bekleniyor"
-                            f.raw -> "GNSS • Uydu"
-                            else -> "Konum • Birleşik"
-                        },
-                        if (f != null) Mint else Amber,
-                    )
-                }
-                if (allowed)
-                    OutlinedButton(onClick = toggle) {
-                        Text(
-                            if (tracking != null) "■  İzi durdur" else "●  İz kaydı",
-                            color = if (tracking != null) Red else Amber,
+            androidx.compose.animation.AnimatedVisibility(visible = !full) {
+                Column {
+                    if (room.isNotBlank()) ModeBadge(vm.sync, room)
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Image(
+                            androidx.compose.ui.res.painterResource(R.drawable.emblem),
+                            null,
+                            Modifier.size(48.dp).clip(CircleShape),
                         )
-                    }
-            }
-            if (!allowed)
-                Actions {
-                    Btn("Hassas konuma izin ver") {
-                        permissions.launch(
-                            arrayOf(
-                                Manifest.permission.ACCESS_FINE_LOCATION,
-                                Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "MEB AKUB",
+                                letterSpacing = 2.sp,
+                                fontWeight = FontWeight.Black,
+                                fontSize = 18.sp,
                             )
-                        )
-                    }
-                    Alt("Ayarlar") {
-                        c.startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:${c.packageName}"),
+                            Label(
+                                when {
+                                    f == null -> "Konum bekleniyor"
+                                    f.raw -> "GNSS • Uydu"
+                                    else -> "Konum • Birleşik"
+                                },
+                                if (f != null) Mint else Amber,
                             )
-                        )
+                        }
+                        if (allowed)
+                            OutlinedButton(onClick = toggle) {
+                                Text(
+                                    if (tracking != null) "■  İzi durdur" else "●  İz kaydı",
+                                    color = if (tracking != null) Red else Amber,
+                                )
+                            }
+                    }
+                    if (!allowed)
+                        Actions {
+                            Btn("Hassas konuma izin ver") {
+                                permissions.launch(
+                                    arrayOf(
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                                    )
+                                )
+                            }
+                            Alt("Ayarlar") {
+                                c.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.parse("package:${c.packageName}"),
+                                    )
+                                )
+                            }
+                        }
+                    else if (!enabled)
+                        TextButton({
+                            c.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                        }) {
+                            Text("GPS kapalı • Konum ayarlarını aç")
+                        }
+                    if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    if (sharing)
+                        TextButton({ vm.sync.stopSharing() }) {
+                            Text("● Konum paylaşımı açık • Durdur", color = Red)
+                        }
+                    if (vm.target != null && (vm.tab == 0 || vm.tab == 1 && vm.trip == null)) {
+                        if (selected != null) Hud(selected, f, heading) { vm.clearSiteLock() }
+                        else
+                            TextButton({ vm.clearSiteLock() }) {
+                                Text("Hedef artık paylaşılmıyor • Kapat")
+                            }
                     }
                 }
-            else if (!enabled)
-                TextButton({ c.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }) {
-                    Text("GPS kapalı • Konum ayarlarını aç")
-                }
-            if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (sharing)
-                TextButton({ vm.sync.stopSharing() }) {
-                    Text("● Konum paylaşımı açık • Durdur", color = Red)
-                }
-            val lock = vm.target
-            if (lock != null && vm.tab <= 1) {
-                val selected =
-                    when {
-                        vm.targetOwner != null ->
-                            crew.find { it.owner == vm.targetOwner }?.marker(now)
-                        vm.targetSite != null -> allSites.find { it.id == vm.targetSite }?.pin()
-                        lock.id < 0 -> members.find { it.name == lock.name }
-                        else -> lock
-                    }
-                if (selected != null) Hud(selected, f, heading) { vm.target = null }
-                else TextButton({ vm.target = null }) { Text("Hedef artık paylaşılmıyor • Kapat") }
             }
             Box(Modifier.weight(1f)) {
                 when (vm.tab) {
                     0 -> Dashboard(vm, f, sensors, heading)
-                    1 -> FieldMap(vm, data, members, f, allSites, crew, shared, now)
+                    1 ->
+                        FieldMap(
+                            vm,
+                            data,
+                            members,
+                            f,
+                            allSites,
+                            crew,
+                            shared,
+                            now,
+                            selected,
+                            heading,
+                            networkAvailable,
+                        )
                     2 -> Records(vm, data, tracking, sites, room, entries, now)
                     3 -> TeamRoom(vm, reports, f, entries, crew, now)
                     5 -> WeatherScreen(vm, f)
@@ -350,7 +390,23 @@ fun Console(vm: FieldModel) {
             }
         }
     }
-    vm.pending?.let { PinDialog(vm, it) }
+    vm.pending?.let { PinDialog(vm, it, f, networkAvailable) }
+    vm.detail?.let { d ->
+        val latest =
+            when {
+                d.owner != null -> crew.find { it.owner == d.owner }?.marker(now)
+                d.site != null -> allSites.find { it.id == d.site }?.pin()
+                d.sharedKey != null -> shared.find { it.row.key == d.sharedKey }?.packet?.pin
+                d.pin.id < 0 -> members.find { it.name == d.pin.name }
+                else -> d.pin
+            }
+        if (latest != null) MarkerSheet(vm, d.copy(pin = latest), f, networkAvailable)
+        else
+            LaunchedEffect(d) {
+                vm.detail = null
+                vm.message("Hedef artık paylaşılmıyor")
+            }
+    }
     vm.siteEditor?.let { site ->
         key(site.id) {
             SiteEditor(vm, site, data, room, entries.any { it.row.key == "site_" + site.id })
