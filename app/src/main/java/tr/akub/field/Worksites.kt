@@ -76,15 +76,7 @@ fun Stamp(site: Worksite) {
 }
 
 @Composable
-fun ShareControl(shared: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("Ekiple Paylaş", Modifier.weight(1f))
-        Switch(shared, onChange)
-    }
-}
-
-@Composable
-fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String, shared: Boolean) {
+fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String) {
     val choices =
         remember(site, data.shapes, room) {
             data.shapes.filter {
@@ -110,7 +102,6 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String, shar
     var dead by rememberSaveable { mutableStateOf(site.deceased.toString()) }
     var expected by rememberSaveable { mutableStateOf(site.trapped?.toString().orEmpty()) }
     var height by rememberSaveable { mutableStateOf(site.point.h?.toString().orEmpty()) }
-    var share by rememberSaveable(room) { mutableStateOf(shared) }
     val h = height.replace(',', '.').toDoubleOrNull()?.takeIf { it.isFinite() }
     val draft =
         site.copy(
@@ -189,8 +180,7 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String, shar
                 Title("INSARAG işaret önizlemesi")
                 if (triage == null) Label("Önizleme ve kayıt için triyaj seçin", Amber)
                 else Stamp(draft)
-                if (shared) Label("Ekiple paylaşılıyor")
-                else if (room.isNotEmpty()) ShareControl(share) { share = it }
+                Label("Ekiple otomatik eşitlenir")
                 if (!sitePattern.matches(suffix)) Label("Alan numarası geçersiz", Red)
                 if (team.isBlank()) Label("Ekip kodu gerekli", Amber)
                 Actions {
@@ -202,7 +192,7 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String, shar
                             dead.isNotEmpty() &&
                             (height.isBlank() || h != null),
                     ) {
-                        vm.saveSite(draft, shared || share)
+                        vm.saveSite(draft)
                     }
                     Alt("İptal", close)
                 }

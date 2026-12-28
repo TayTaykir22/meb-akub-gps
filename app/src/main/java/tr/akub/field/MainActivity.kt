@@ -219,6 +219,8 @@ fun Console(vm: FieldModel) {
             vm.target == null &&
             !vm.busy,
     )
+    val path by vm.sync.route.collectAsStateWithLifecycle()
+    val queueSize by vm.sync.queued.collectAsStateWithLifecycle()
     val rawEntries by vm.sync.entries.collectAsStateWithLifecycle()
     val entries = remember(rawEntries, room) { rawEntries.filter { it.row.room == room } }
     val crew = remember(entries) { crews(entries) }
@@ -230,7 +232,14 @@ fun Console(vm: FieldModel) {
                 delay(5000)
             }
         }
-    val shared = remember(entries) { entries.filter { it.row.owner != "self" } }
+    val shared =
+        remember(entries, data) {
+            entries.filter {
+                it.row.owner != "self" &&
+                    (it.packet.sector == null ||
+                        data.shapes.none { shape -> shape.path.name == it.packet.sector.path.name })
+            }
+        }
     val allSites =
         remember(sites, shared) {
             sites + shared.filter { it.row.kind == "site" }.mapNotNull { it.packet.site }
@@ -258,13 +267,14 @@ fun Console(vm: FieldModel) {
                 vm.targetSite != null -> allSites.find { it.id == vm.targetSite }?.pin()
                 vm.targetSharedKey != null ->
                     shared.find { it.row.key == vm.targetSharedKey }?.packet?.pin
+                lock.id > 0 -> data.pins.find { it.id == lock.id && it.roomId == lock.roomId }
                 lock.id < 0 -> members.find { it.name == lock.name }
                 else -> lock
             }
         }
     LaunchedEffect(selected, f, networkAvailable, vm.trip?.phase) {
         if (selected != null) vm.updateRoute(f?.p, selected.point, networkAvailable)
-        else if (vm.target != null && vm.trip != null) {
+        else if (vm.target != null && (vm.trip != null || vm.targetSharedKey != null || (vm.target?.id ?: 0L) > 0L)) {
             vm.clearSiteLock()
             vm.message("Hedef artık paylaşılmıyor • Rota kapatıldı")
         }
@@ -309,6 +319,13 @@ fun Console(vm: FieldModel) {
                                 fontWeight = FontWeight.Black,
                                 fontSize = 18.sp,
                             )
+                            if (room.isNotEmpty())
+                                Label(
+                                    path.title +
+                                        if (queueSize > 0 || path == Pathway.OFF) " ($queueSize)"
+                                        else "",
+                                    if (path == Pathway.OFF) Amber else Mint,
+                                )
                             Label(
                                 when {
                                     f == null -> "Konum bekleniyor"
@@ -397,6 +414,7 @@ fun Console(vm: FieldModel) {
                 d.owner != null -> crew.find { it.owner == d.owner }?.marker(now)
                 d.site != null -> allSites.find { it.id == d.site }?.pin()
                 d.sharedKey != null -> shared.find { it.row.key == d.sharedKey }?.packet?.pin
+                d.pin.id > 0 -> data.pins.find { it.id == d.pin.id && it.roomId == d.pin.roomId }
                 d.pin.id < 0 -> members.find { it.name == d.pin.name }
                 else -> d.pin
             }
@@ -407,11 +425,7 @@ fun Console(vm: FieldModel) {
                 vm.message("Hedef artık paylaşılmıyor")
             }
     }
-    vm.siteEditor?.let { site ->
-        key(site.id) {
-            SiteEditor(vm, site, data, room, entries.any { it.row.key == "site_" + site.id })
-        }
-    }
+    vm.siteEditor?.let { site -> key(site.id) { SiteEditor(vm, site, data, room) } }
 }
 
 @Composable

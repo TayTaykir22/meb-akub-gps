@@ -2,7 +2,6 @@ package tr.akub.field
 
 import androidx.room.*
 import java.security.MessageDigest
-import java.security.SecureRandom
 import java.util.UUID
 import kotlin.math.abs
 import kotlinx.coroutines.flow.Flow
@@ -133,12 +132,6 @@ fun due(previous: Pos?, current: Pos, elapsed: Long) =
         elapsed >= 15000 ||
         (elapsed >= 1000 && route(previous, current).meters > 10)
 
-fun generateCode(): String {
-    val rng = SecureRandom()
-    val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-    return "AKUB-" + (1..12).map { chars[rng.nextInt(chars.length)] }.joinToString("")
-}
-
 fun roomKey(code: String): String {
     require(code.matches(Regex("AKUB-[A-Z0-9]{4,24}")))
     return MessageDigest.getInstance("SHA-256").digest(code.toByteArray()).joinToString("") {
@@ -185,7 +178,7 @@ data class Operation(
         uid: String?,
         author: String?,
         now: Long = System.currentTimeMillis(),
-    ) = active(id, uid, now) && mode == OperationMode.DRILL && uid == author
+    ) = false
 }
 
 @Entity(primaryKeys = ["room", "key"])
@@ -199,7 +192,7 @@ data class Entry(
     val inactive: Boolean? = null,
 )
 
-@Entity(primaryKeys = ["room", "key"])
+@Entity(tableName = "outbox_events", primaryKeys = ["room", "key"])
 data class Pending(
     val room: String,
     val key: String,
@@ -229,6 +222,46 @@ data class Crew(val owner: String, val profile: Profile, val fix: Broadcast?) {
 
 @Dao
 abstract class CoordinationDao {
+
+    @Query("SELECT * FROM Operation WHERE joined=1 ORDER BY expires DESC")
+    abstract fun saved(): Flow<List<Operation>>
+
+    @Query("SELECT * FROM tombstones WHERE room=:room")
+    abstract suspend fun marks(room: String): List<Tombstone>
+
+    @Upsert abstract suspend fun mark(t: Tombstone)
+
+    @Query("SELECT * FROM Entry WHERE room=:room")
+    abstract suspend fun rows(room: String): List<Entry>
+
+    @Query("DELETE FROM outbox_events WHERE room=:room AND `key`=:key")
+    abstract suspend fun discard(room: String, key: String)
+
+    @Query(
+        "DELETE FROM Worksite WHERE sector IN (SELECT uid FROM Path WHERE roomId=:room AND (:code='' OR name=:code)) AND (:site='' OR code=:site)"
+    )
+    abstract suspend fun purgeSites(room: String, code: String, site: String)
+
+    @Query(
+        "DELETE FROM Path WHERE roomId=:room AND (:code='' OR (name=:code AND stage IS NOT NULL))"
+    )
+    abstract suspend fun purgePaths(room: String, code: String)
+
+    @Query("DELETE FROM Pin WHERE roomId=:room AND id=:id")
+    abstract suspend fun purgePin(room: String, id: Long)
+
+    @Query("DELETE FROM Worksite WHERE id=:id AND sector IN (SELECT uid FROM Path WHERE roomId=:room)")
+    abstract suspend fun purgeSite(room: String, id: String)
+
+    @Query("DELETE FROM Path WHERE roomId=:room AND uid=:id AND stage IS NOT NULL AND NOT EXISTS(SELECT 1 FROM Worksite WHERE sector=:id)")
+    abstract suspend fun purgeSector(room: String, id: String)
+
+    @Query("DELETE FROM Pin WHERE roomId=:room") abstract suspend fun purgePins(room: String)
+
+    @Query("DELETE FROM Operation WHERE room=:room") abstract suspend fun purgeRoom(room: String)
+
+    @Query("DELETE FROM Entry WHERE room=:room") abstract suspend fun purgeEntries(room: String)
+
     @Query("SELECT * FROM Worksite ORDER BY code") abstract fun sites(): Flow<List<Worksite>>
 
     @Query("SELECT * FROM Worksite") abstract suspend fun snapshotSites(): List<Worksite>
@@ -283,21 +316,31 @@ abstract class CoordinationDao {
     @Upsert abstract suspend fun enqueue(p: Pending)
 
     @Query(
-        "SELECT * FROM Pending ORDER BY CASE kind WHEN 'stop' THEN 0 WHEN 'leave' THEN 2 ELSE 1 END,rowid"
+        "SELECT * FROM outbox_events ORDER BY CASE kind WHEN 'stop' THEN 0 WHEN 'leave' THEN 2 ELSE 1 END,rowid"
     )
     abstract suspend fun pending(): List<Pending>
 
-    @Query("SELECT count(*) FROM Pending WHERE room=:room")
+    @Query("SELECT count(*) FROM outbox_events WHERE room=:room")
     abstract fun count(room: String): Flow<Int>
 
-    @Query("DELETE FROM Pending WHERE room=:room AND key=:key AND revision=:revision")
+    @Query("DELETE FROM outbox_events WHERE room=:room AND key=:key AND revision=:revision")
     abstract suspend fun ack(room: String, key: String, revision: String)
 
-    @Query("DELETE FROM Pending WHERE room=:room") abstract suspend fun cancelPending(room: String)
+    @Query("DELETE FROM outbox_events WHERE room=:room")
+    abstract suspend fun cancelPending(room: String)
 
     @Transaction
     open suspend fun stage(row: Entry, actor: String? = null) {
+        require(!blocked(row, actor.orEmpty(), marks(row.room))) { "Komuta merkezi bu kaydı sildi" }
         put(row)
-        enqueue(Pending(row.room, row.key, row.kind, actor = actor))
+        enqueue(
+            Pending(
+                row.room,
+                row.key,
+                row.kind,
+                revision = eventKey(row.room, actor.orEmpty() + "_" + row.key, row.time),
+                actor = actor,
+            )
+        )
     }
 }

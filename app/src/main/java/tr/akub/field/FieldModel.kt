@@ -23,12 +23,24 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     private val scope = viewModelScope
     private val policy = SharingStarted.WhileSubscribed(5000)
     val reports = dao.reports().stateIn(scope, policy, emptyList())
-    val data = app.mission.changes.stateIn(scope, policy, Dataset())
+    val data =
+        combine(app.mission.changes, app.sync.room) { d, h ->
+                d.copy(
+                    pins = d.pins.filter { it.roomId == null || it.roomId == h },
+                    shapes = d.shapes.filter { it.path.roomId == null || it.path.roomId == h },
+                )
+            }
+            .stateIn(scope, policy, Dataset())
     val compass = orientation(app).stateIn(scope, policy, Compass())
     var geoid by mutableStateOf<Geoid?>(null)
     val weather = WeatherRepository(app.ops)
     val sync = app.sync
-    val sites = app.ops.sites().stateIn(scope, policy, emptyList())
+    val sites =
+        combine(app.ops.sites(), data) { rows, d ->
+                val keys = d.shapes.map { it.path.uid }.toSet()
+                rows.filter { it.sector in keys }
+            }
+            .stateIn(scope, policy, emptyList())
     var release by mutableStateOf<ReleaseUpdate?>(null)
     private var checked = false
 
@@ -105,7 +117,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
             }
     }
 
-    var tab by mutableIntStateOf(1)
+    var tab by mutableIntStateOf(if (sync.room.value.isEmpty()) 3 else 1)
     var triageFilter by mutableStateOf<Triage?>(null)
     var statusFilter by mutableStateOf<SiteState?>(null)
     var siteEditor by mutableStateOf<Worksite?>(null)
@@ -175,7 +187,9 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         }
         val prefix = shape.path.name + "-"
         val used = sites.value.filter { it.sector == shape.path.uid }.map { it.code }.toSet()
-        val number = (1..99999).firstOrNull { prefix + it !in used } ?: return
+        val remote = sync.entries.value.mapNotNull { it.packet.site?.code }.toSet()
+        val number =
+            (1..99999).firstOrNull { prefix + it !in used && prefix + it !in remote } ?: return
         siteEditor =
             Worksite(
                 shape.path.uid,
@@ -193,7 +207,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         pending = null
     }
 
-    fun saveSite(site: Worksite, share: Boolean) = work {
+    fun saveSite(site: Worksite) = work {
         if (!requireRoom()) return@work
         val shape = data.value.shapes.find { it.path.uid == site.sector && it.path.stage != null }
         if (
@@ -206,14 +220,17 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
             return@work
         }
         if (
-            sites.value.any { it.sector == site.sector && it.id != site.id && it.code == site.code }
+            sites.value.any {
+                it.sector == site.sector && it.id != site.id && it.code == site.code
+            } ||
+                sync.entries.value.any {
+                    it.row.owner != "self" && it.packet.site?.code == site.code
+                }
         ) {
             message("Çalışma alanı kodu kullanımda")
             return@work
         }
-        val saved = sync.save(site, editing)
-        if (share || app.ops.entry(sync.room.value, "site_" + site.id) != null)
-            sync.share(saved, true)
+        sync.save(site, editing)
         siteEditor = null
         focus = site.point
         tab = 1
@@ -256,6 +273,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
     init {
         scope.launch {
             sync.room.collect {
+                if (it.isEmpty()) clearSiteLock()
                 if (drawingRoom != it) {
                     drawing = false
                     draft = emptyList()
@@ -332,26 +350,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
 
     fun stage(p: Path) = work {
         if (!requireRoom()) return@work
-        val next = sync.changeStage(p)
-        if (p.roomId != null && app.ops.entry(p.roomId, "sector_" + p.uid) != null) {
-            data.value.shapes
-                .find { it.path.uid == p.uid }
-                ?.let { sync.share(it.copy(path = next), true) }
-        }
-    }
-
-    fun delete(p: Path) = work {
-        if (p.stage == null && p.roomId == sync.room.value)
-            sync.erase(DrillRemoval(p.roomId, track = p.uid))
-    }
-
-    fun delete(pin: Pin) = work {
-        if (
-            pin.roomId == sync.room.value &&
-                sync.erase(DrillRemoval(pin.roomId, pinId = pin.id)) &&
-                target == pin
-        )
-            clearSiteLock()
+        sync.changeStage(p)
     }
 
     fun track() {

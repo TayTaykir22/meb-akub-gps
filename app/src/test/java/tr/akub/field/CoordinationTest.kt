@@ -14,7 +14,7 @@ class CoordinationTest {
     fun authorAndActiveRoomPolicy() {
         val op =
             Operation("r", "AKUB-1234", false, 100, true, OperationMode.DRILL, "owner", "author")
-        assertTrue(op.permitsDeletion("r", "author", "author", 99))
+        assertFalse(op.permitsDeletion("r", "author", "author", 99))
         assertFalse(op.permitsDeletion("r", "author", "owner", 99))
         assertFalse(op.permitsDeletion("r", "owner", "author", 99))
         assertFalse(op.permitsDeletion("r", "author", null, 99))
@@ -25,14 +25,6 @@ class CoordinationTest {
         assertFalse(op.copy(memberUid = null).active("r", "author", 99))
         assertFalse(op.copy(mode = null).permitsDeletion("r", "author", "author", 99))
         assertFalse(op.copy(mode = OperationMode.REAL).permitsDeletion("r", "author", "author", 99))
-    }
-
-    @Test
-    fun creationGate() {
-        assertTrue(validCreationCode("2494"))
-        listOf(null, "", "249", "02494", "2494 ", "2495").forEach {
-            assertFalse(validCreationCode(it))
-        }
     }
 
     @Test
@@ -119,7 +111,7 @@ class CoordinationTest {
 
     @Test
     fun roomCodes() {
-        val keys = (1..200).map { roomKey(generateCode()) }
+        val keys = (1..200).map { roomKey("AKUB-" + it.toString().padStart(6, '0')) }
         assertEquals(200, keys.toSet().size)
         assertEquals(64, roomKey("AKUB-2204").length)
         assertThrows(IllegalArgumentException::class.java) { roomKey("AKUB-../room") }

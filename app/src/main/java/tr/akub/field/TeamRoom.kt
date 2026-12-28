@@ -55,10 +55,18 @@ fun TeamRoom(
     crew: List<Crew>,
     now: Long,
 ) {
+    var advanced by rememberSaveable { mutableStateOf(false) }
     val repo = vm.sync
     val c = LocalContext.current
     val room by repo.room.collectAsStateWithLifecycle()
-    var selectedMode by rememberSaveable(room) { mutableStateOf<OperationMode?>(null) }
+    val saved by repo.saved.collectAsStateWithLifecycle()
+    val settings = c.getSharedPreferences("field", Context.MODE_PRIVATE)
+    var devices by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
+    var selected by remember { mutableStateOf(settings.getString("meshDevice", "").orEmpty()) }
+    val requestBle =
+        rememberLauncherForActivityResult(RequestPermission()) { ok ->
+            if (ok) devices = repo.mesh.paired() else vm.message("Bluetooth izni gerekli")
+        }
     val code by repo.code.collectAsStateWithLifecycle()
     val profile by repo.profile.collectAsStateWithLifecycle()
     val sharing by repo.sharing.collectAsStateWithLifecycle()
@@ -70,7 +78,6 @@ fun TeamRoom(
     var name by rememberSaveable { mutableStateOf(profile.name) }
     var role by rememberSaveable { mutableStateOf(profile.role) }
     var invite by rememberSaveable { mutableStateOf("") }
-    var gate by remember(room) { mutableStateOf<OperationMode?>(null) }
     var showQr by remember { mutableStateOf(false) }
     var leave by remember { mutableStateOf(false) }
     val file =
@@ -103,7 +110,7 @@ fun TeamRoom(
         when (view) {
             2 -> Team(vm, reports, fix)
             1 ->
-                if (room.isBlank()) Page { Label("Önce operasyon odası oluşturun veya katılın.") }
+                if (room.isBlank()) Page { Label("Önce operasyon odasına katılın.") }
                 else Chat(vm, fix, entries, queued)
             else ->
                 LazyColumn(
@@ -111,27 +118,22 @@ fun TeamRoom(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item {
-                        Title("Operasyon odası")
-                        if (!repo.configured)
-                            Label(
-                                "Yerel kip • Firebase yapılandırılmadı. Kayıtlar yalnızca bu cihazda.",
-                                Amber,
-                            )
-                        else
-                            Label(
-                                if (!online) "Çevrimdışı • Bekleyen $queued"
-                                else "$notice • Bekleyen $queued",
-                                if (online) Mint else Amber,
-                            )
+                        Title(if (room.isEmpty()) "Odaya Katıl" else "Operasyon odası")
+                        Label(
+                            notice.ifEmpty { "Oda kodu veya QR ile katılın" } +
+                                " • Bekleyen $queued",
+                            if (online) Mint else Amber,
+                        )
                     }
                     item {
                         Block {
                             Field("Ad / çağrı kodu", name) { name = it.take(24) }
                             Actions { roles.forEach { r -> Choice(r, role == r) { role = r } } }
                             Actions {
-                                Btn("Profili kaydet", name.isNotBlank()) {
-                                    vm.work { repo.update(name.trim(), role, profile.status) }
-                                }
+                                if (room.isNotEmpty())
+                                    Btn("Profili kaydet", name.isNotBlank()) {
+                                        vm.work { repo.update(name.trim(), role, profile.status) }
+                                    }
                                 Label("Pil %${c.battery()}")
                             }
                             if (room.isNotEmpty()) {
@@ -153,36 +155,69 @@ fun TeamRoom(
                     if (room.isBlank())
                         item {
                             Block {
-                                Label(
-                                    "Oda kodunu yalnızca yetkili kişilerle paylaşın. Kod, odaya erişim sağlar. Oda süresi 72 saattir."
-                                )
-                                Label("Operasyon türünü seçin • Sonradan değiştirilemez")
-                                Choice("Tatbikat", selectedMode == OperationMode.DRILL) {
-                                    selectedMode = OperationMode.DRILL
-                                }
-                                Choice("Gerçek Operasyon", selectedMode == OperationMode.REAL) {
-                                    selectedMode = OperationMode.REAL
-                                }
-                                Btn("Yeni oda oluştur", name.isNotBlank() && selectedMode != null) {
-                                    gate = selectedMode
-                                }
-                                HorizontalDivider()
+                                Label("Davet kodunu yalnızca yetkili kişilerle paylaşın.")
+                                saved
+                                    .filter { it.expires > now }
+                                    .forEach { op ->
+                                        Alt(op.code + " • Kayıtlı oda") {
+                                            invite = op.code
+                                        }
+                                    }
                                 Field("Operasyon kodu", invite) {
                                     invite = it.uppercase(Locale.ROOT).trim().take(29)
                                 }
                                 Actions {
                                     Btn(
-                                        "Katıl",
+                                        "Odaya Katıl",
                                         name.isNotBlank() &&
                                             runCatching { roomKey(invite) }.isSuccess,
                                     ) {
-                                        vm.work { repo.enter(invite, false, name.trim(), role) }
+                                        vm.work {
+                                            repo.enter(invite, name.trim(), role)
+                                            if (repo.room.value.isNotBlank()) vm.tab = 1
+                                        }
                                     }
                                     Alt("QR görseli aç") { file.launch(arrayOf("image/*")) }
                                 }
                             }
                         }
-                    else {
+                    item {
+                        Block {
+                            Alt(
+                                if (advanced) "Bağlantı ayarlarını kapat"
+                                else "LoRa ayarları"
+                            ) {
+                                advanced = !advanced
+                            }
+                            if (advanced) {
+                                Label("LoRa Mesh • " + selected.ifBlank { "Kapalı" })
+                                Actions {
+                                    Alt("Eşleşmiş cihazlar") {
+                                        if (Build.VERSION.SDK_INT >= 31)
+                                            requestBle.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                                        else devices = repo.mesh.paired()
+                                    }
+                                    if (selected.isNotEmpty())
+                                        Alt("Bağlantıyı kes") {
+                                            selected = ""
+                                            repo.mesh.select("")
+                                        }
+                                }
+                                devices.forEach { (address, name) ->
+                                    Alt(name + " • " + address) {
+                                        repo.mesh.select(address)
+                                        selected = address
+                                        devices = emptyList()
+                                    }
+                                }
+                                Label(
+                                    "Özel Meshtastic kanalı 0 • Tam kayıtlar merkez bağlantısını bekler."
+                                )
+                            }
+                        }
+                    }
+
+                    if (room.isNotBlank()) {
                         item {
                             Block {
                                 ModeBadge(repo, room)
@@ -190,7 +225,7 @@ fun TeamRoom(
                                 Actions {
                                     Alt("QR kod") { showQr = true }
                                     Alt("Kopyala") { c.copyText(code) }
-                                    if (repo.configured) Alt("Yeniden dene") { repo.retry() }
+
                                     Alt("Ayrıl") { leave = true }
                                 }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -212,7 +247,7 @@ fun TeamRoom(
                                                 )
                                             else start()
                                         },
-                                        enabled = repo.configured,
+                                        enabled = true,
                                     )
                                 }
                                 Label(
@@ -269,47 +304,6 @@ fun TeamRoom(
                     }
                 }
         }
-    }
-    gate?.let { mode ->
-        var input by remember { mutableStateOf("") }
-        var error by remember { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { gate = null },
-            title = { Title("Oda oluşturma şifresi") },
-            text = {
-                OutlinedTextField(
-                    input,
-                    {
-                        input = it
-                        error = false
-                    },
-                    singleLine = true,
-                    label = { Text("Şifre") },
-                    isError = error,
-                    supportingText = { if (error) Text("Hatalı oda oluşturma şifresi.") },
-                    visualTransformation =
-                        androidx.compose.ui.text.input.PasswordVisualTransformation(),
-                    keyboardOptions =
-                        androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType =
-                                androidx.compose.ui.text.input.KeyboardType.NumberPassword
-                        ),
-                )
-            },
-            confirmButton = {
-                Btn("Oda oluştur") {
-                    if (!validCreationCode(input)) error = true
-                    else {
-                        val codeInput = input
-                        gate = null
-                        vm.work {
-                            repo.enter(generateCode(), true, name.trim(), role, mode, codeInput)
-                        }
-                    }
-                }
-            },
-            dismissButton = { Alt("İptal") { gate = null } },
-        )
     }
     if (showQr)
         AlertDialog(

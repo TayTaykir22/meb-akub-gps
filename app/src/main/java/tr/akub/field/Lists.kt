@@ -30,39 +30,25 @@ fun Records(
     val op by vm.sync.operation.collectAsStateWithLifecycle()
     val uid by vm.sync.identity.collectAsStateWithLifecycle()
     val active = op?.active(room, uid, now) == true
-    val allowed = active && op?.mode == OperationMode.DRILL
-    fun own(id: String?, creator: String?) = allowed && id == room && creator == uid
-    val remote =
-        entries.filter { it.row.owner != "self" && it.row.kind in listOf("site", "sector") }
-    var removal by remember(room) { mutableStateOf<Pair<String, DrillRemoval>?>(null) }
-    fun confirm(label: String, req: DrillRemoval) {
-        removal = label to req
-    }
-
-    var delete by remember(room, uid) { mutableStateOf<(() -> Unit)?>(null) }
+    val remote = entries.filter { it.row.owner != "self" && it.row.kind == "site" }
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
             Title("Sektörler ve izler")
+            Label("Kayıtları yalnızca komuta merkezi silebilir.")
             Actions {
                 Btn("Arama Alanı Çiz") { vm.startDrawing() }
                 Alt("GPX / KML") { vm.tab = 4 }
             }
             Label("Çalışma alanı eklemek için sektör içinde bir noktaya dokunun.")
-            if (!allowed)
-                Label("Yalnızca etkin tatbikat odasında kendi kayıtlarınızı silebilirsiniz.")
         }
         if (d.shapes.isEmpty()) item { Label("Haritada alan çizin veya iz kaydını başlatın.") }
         d.shapes.forEach { shape ->
             val p = shape.path
             val bound = room.isNotEmpty() && p.roomId == room
-            val editable = bound || room.isEmpty()
-            val cascade =
-                own(p.roomId, p.creatorUid) &&
-                    sites.none { it.sector == p.uid && it.creatorUid != uid } &&
-                    remote.none { it.packet.site?.sector == p.uid }
+            val editable = bound && p.creatorUid == uid
             item(key = p.uid) {
                 Block {
                     Title(p.name)
@@ -82,15 +68,7 @@ fun Records(
                         }
                         if (p.stage != null) {
                             if (editable) Alt("Durum değiştir") { vm.stage(p) }
-                            Btn("Sil", cascade) {
-                                val ids = sites.filter { it.sector == p.uid }.map { it.id }.toSet()
-                                confirm(
-                                    p.name + " sektörü ve bağlı " + ids.size + " çalışma alanı",
-                                    DrillRemoval(room, p.uid, ids, true),
-                                )
-                            }
-                        } else if (p.uid != tracking)
-                            Btn("Sil", own(p.roomId, p.creatorUid)) { delete = { vm.delete(p) } }
+                        }
                     }
                     if (p.stage != null) {
                         if (!bound)
@@ -98,10 +76,7 @@ fun Records(
                                 if (p.roomId == null) "Odaya bağlı değil • Silme kapalı"
                                 else "Başka odaya ait • Korumalı"
                             )
-                        else if (entries.any { it.row.key == "sector_" + p.uid })
-                            Label("Sektör ekiple paylaşılıyor")
-                        else if (active && p.creatorUid == uid)
-                            ShareControl(false) { vm.work { vm.sync.share(shape, true) } }
+                        else Label("Otomatik eşitleme")
                     }
                 }
             }
@@ -117,17 +92,9 @@ fun Records(
                                 vm.lock(site.pin(), site = site.id)
                             }
                             if (editable) Alt("Güncelle") { vm.edit(site) }
-                            Btn("Sil", own(p.roomId, site.creatorUid)) {
-                                confirm(
-                                    site.code + " çalışma alanı",
-                                    DrillRemoval(room, p.uid, setOf(site.id)),
-                                )
-                            }
                         }
                         if (bound && active && site.creatorUid == uid) {
-                            val shared = entries.any { it.row.key == "site_" + site.id }
-                            if (shared && !allowed) Label("Ekiple paylaşılıyor • Korumalı")
-                            else ShareControl(shared) { on -> vm.work { vm.sync.share(site, on) } }
+                            Label("Otomatik eşitleme")
                         }
                     }
                 }
@@ -148,7 +115,7 @@ fun Records(
                             vm.tab = 1
                         }
                     }
-                    Label("Ekip kaydı • Yalnızca oluşturan kişi silebilir")
+                    Label("Ekip kaydı • Silme yetkisi komuta merkezinde")
                 }
             }
         }
@@ -160,45 +127,12 @@ fun Records(
                 Text(dd(pin.point))
                 Label(stamp(pin.point.time) + " • " + (pin.point.h?.let { it.f() + " m" } ?: "—"))
                 if (pin.note.isNotBlank()) Text(pin.note)
-                Actions {
-                    Btn("Hedefe kilitlen") { vm.lock(pin) }
-                    Btn("Sil", own(pin.roomId, pin.creatorUid)) { delete = { vm.delete(pin) } }
-                }
+                Actions { Btn("Hedefe kilitlen") { vm.lock(pin) } }
                 if (active && pin.roomId == room && pin.creatorUid == uid) {
-                    val shared = entries.any { it.row.key == "pin_" + pin.id }
-                    if (shared && !allowed) Label("Ekiple paylaşılıyor • Korumalı")
-                    else ShareControl(shared) { on -> vm.work { vm.sync.share(pin, on) } }
+                    Label("Otomatik eşitleme")
                 }
             }
         }
-    }
-    removal?.let { (label, request) ->
-        AlertDialog(
-            { removal = null },
-            title = { Title("Tatbikat kaydı silinsin mi?") },
-            text = { Text(label + " kalıcı olarak silinecek. Bu işlem geri alınamaz.") },
-            confirmButton = {
-                Btn("Sil", allowed) {
-                    vm.work { vm.sync.erase(request) }
-                    removal = null
-                }
-            },
-            dismissButton = { Alt("İptal") { removal = null } },
-        )
-    }
-    delete?.let { action ->
-        AlertDialog(
-            { delete = null },
-            title = { Title("Kayıt silinsin mi?") },
-            text = { Text("Bu işlem geri alınamaz.") },
-            confirmButton = {
-                Btn("Sil", allowed) {
-                    action()
-                    delete = null
-                }
-            },
-            dismissButton = { Alt("İptal") { delete = null } },
-        )
     }
 }
 

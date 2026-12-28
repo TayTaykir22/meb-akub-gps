@@ -6,8 +6,6 @@ const val ROOM_REQUIRED = "Operasyon odasına giriş yapmadan işlemi gerçekle�
 
 class InactiveRoom : IllegalStateException(ROOM_REQUIRED)
 
-fun validCreationCode(value: String?) = value == "2494"
-
 data class DrillRemoval(
     val room: String,
     val sector: String? = null,
@@ -61,47 +59,7 @@ internal suspend fun FieldDb.saveWorksite(
     }
 }
 
-internal suspend fun CoordinationDao.queueRemoval(room: String, key: String, uid: String) {
-    remove(room, key)
-    enqueue(Pending(room, key, "erase", actor = uid))
-}
-
-// Re-read the rows and author inside the same transaction as the outbox writes.
+// Kept for callers compiled against the older operation API. No local or remote mutation.
+@Suppress("UNUSED_PARAMETER")
 internal suspend fun FieldDb.eraseDrill(request: DrillRemoval, uid: String?): Set<String> =
-    withTransaction {
-        val ops = coordination()
-        val room = request.room
-        val op = requireActive(room, uid)
-        require(uid != null && op.mode == OperationMode.DRILL)
-        require(listOfNotNull(request.sector, request.track, request.pinId).size == 1)
-        if (request.sector == null) require(!request.cascade && request.sites.isEmpty())
-        request.pinId?.let {
-            require(dao().removePin(it, room, uid) == 1)
-            ops.queueRemoval(room, "pin_" + it, uid)
-        }
-        request.track?.let { require(dao().removeTrack(it, room, uid) == 1) }
-        request.sector?.let { sector ->
-            val path = ops.sector(sector)
-            require(path != null && path.roomId == room)
-            if (request.cascade) {
-                require(
-                    path.creatorUid == uid &&
-                        ops.linked(sector).map { it.id }.toSet() == request.sites
-                )
-                require(
-                    ops.remote(room).none {
-                        it.kind == "site" && decode(it)?.packet?.site?.sector == sector
-                    }
-                )
-            } else require(request.sites.size == 1)
-            request.sites.forEach {
-                require(ops.removeSite(it, sector, uid) == 1)
-                ops.queueRemoval(room, "site_" + it, uid)
-            }
-            if (request.cascade) {
-                require(ops.removeSector(sector, room, uid) == 1)
-                ops.queueRemoval(room, "sector_" + sector, uid)
-            }
-        }
-        request.sites
-    }
+    throw IllegalArgumentException("Silme yetkisi komuta merkezinde")

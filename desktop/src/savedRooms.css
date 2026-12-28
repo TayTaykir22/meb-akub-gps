@@ -1,0 +1,226 @@
+.welcome form,
+.saved-rooms {
+  min-width: 0;
+}
+.saved-rooms {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.saved-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 46px;
+  gap: 8px;
+}
+.saved-row select {
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+.delete-control button {
+  height: 100%;
+  width: 100%;
+}
+.delete-control button:enabled {
+  color: #ff9298;
+  background: #371f29;
+  border-color: #783646;
+}
+.delete-control button:enabled:hover {
+  background: #682731;
+  border-color: #ff9298;
+}
+.delete-control button:disabled {
+  pointer-events: none;
+}
+.delete-control:has(:disabled) {
+  cursor: not-allowed;
+}
+#lock-reason {
+  color: var(--accent);
+}
+.room-confirm {
+  width: min(440px, 90vw);
+  border: 1px solid #415568;
+  background: var(--panel);
+  color: inherit;
+  padding: 24px;
+  border-radius: 14px;
+  box-shadow: 0 24px 80px #0009;
+}
+.room-confirm::backdrop {
+  background: #040a12cc;
+}
+.room-confirm h2 {
+  font-size: 20px;
+  padding: 0;
+  border: 0;
+}
+.room-confirm h2 svg {
+  color: #ff848a;
+  width: 20px;
+  height: 20px;
+}
+.room-summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  background: var(--bg);
+  padding: 13px;
+  margin: 16px 0;
+  border-radius: 8px;
+}
+.room-summary strong {
+  font:
+    600 15px Consolas,
+    monospace;
+}
+.room-summary span {
+  color: var(--accent);
+  font-weight: 600;
+}
+.room-confirm p {
+  line-height: 1.55;
+}
+.room-confirm .row {
+  margin-top: 22px;
+}
+.room-confirm .danger:hover {
+  background: #702336;
+}
+@media (max-height: 700px) {
+  .welcome form {
+    gap: 15px;
+    padding-block: 30px;
+  }
+}
+
+.master-bar {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.master-bar button,
+.edit-record,
+aside h2 button {
+  font-size: 12px;
+  padding: 7px;
+}
+.master-bar button {
+  white-space: normal;
+}
+.intro .master-bar {
+  margin-top: 10px;
+}
+.approval {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 18px 0;
+  font-size: 13px;
+}
+.approval input {
+  flex: none;
+}
+.room-summary .real,
+.delete-action {
+  color: var(--sar-red, #ff7884);
+}
+.master-report {
+  overflow-wrap: anywhere;
+}
+.master-report code {
+  display: block;
+  margin: 6px 0;
+  user-select: all;
+}
+.member-form {
+  display: grid;
+  gap: 12px;
+}
+.room-confirm input {
+  margin-top: 5px;
+}
+.zone-info {
+  flex-wrap: wrap;
+}
+.zone-info > div {
+  flex-basis: 100%;
+}
+.inspection .line {
+  gap: 4px;
+}
+.inspection .return {
+  font-size: 12px;
+}
+.inspection .edit-record {
+  font-size: 11px;
+}
+
+.master-report {
+  width: min(570px, 94vw);
+  max-height: 90vh;
+  overflow: auto;
+}
+.audit {
+  border-top: 1px solid #344452;
+  padding-top: 12px;
+}
+.audit select {
+  margin-left: 8px;
+  max-width: 100%;
+}
+.audit-counts,
+.audit .row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+.audit-counts span {
+  padding: 6px 9px;
+  background: var(--bg);
+  font-size: 12px;
+  border-radius: 5px;
+}
+.audit-counts b {
+  color: var(--accent);
+}
+.audit-log {
+  max-height: 190px;
+  overflow: auto;
+}
+.audit-log div {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 8px 0;
+  border-top: 1px solid #344452;
+  font-size: 13px;
+}
+
+.master-report details {
+  margin: 12px 0;
+  color: var(--accent);
+}
+.master-report summary {
+  cursor: pointer;
+}
+.audit .row button {
+  flex: 1 1 auto;
+  white-space: normal;
+  padding: 8px 10px;
+}
+.audit select {
+  margin: 5px 0;
+}
+
+.point-popup {
+  position:absolute; z-index:1050; bottom:3rem; left:50%; transform:translateX(-50%);
+  width:min(320px,calc(100% - 32px)); max-height:65%; overflow:auto; overflow-wrap:anywhere;
+  background:#101c27; border:1px solid #50677a; border-radius:12px; padding:12px; box-shadow:0 8px 26px #0009;
+}
+.point-popup .line {display:flex; align-items:center; justify-content:space-between; gap:8px}
+.point-delete {display:inline-flex; gap:5px; align-items:center; flex-shrink:0}
+.audit-log small {overflow-wrap:anywhere}

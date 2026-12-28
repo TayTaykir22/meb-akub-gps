@@ -4,44 +4,80 @@ service cloud.firestore {
     function signed() { return request.auth != null; }
     function uid() { return request.auth.uid; }
     function root(r) { return /databases/$(database)/documents/rooms/$(r); }
+    // Only admins enroll a desktop. A disabled grant cannot be re-created by a client.
+    match /desktop_grants/{desktop}/rooms/{r} {
+      allow get: if signed() && uid() == desktop;
+      allow create: if signed() && uid() == desktop && r.matches('^[0-9a-f]{64}$')
+        && request.resource.data == {'enabled': true}
+        && get(/databases/$(database)/documents/desktop_devices/$(desktop)).data.enabled == true
+        && get(root(r)).data.owner == desktop && !gone(r);
+    }
+    function command(r) {
+      return signed() && r.matches('^[0-9a-f]{64}$')
+        && get(/databases/$(database)/documents/desktop_grants/$(request.auth.uid)/rooms/$(r)).data.enabled == true;
+    }
+    function gone(r) { return exists(/databases/$(database)/documents/room_deletions/$(r)); }
+    function removed(r,t,id) {
+      return exists(/databases/$(database)/documents/room_deletions/$(r)/$(t)/$(id));
+    }
     function active(r) {
-      return signed() && get(root(r)).data.expires > request.time;
+      return signed() && !gone(r) && get(root(r)).data.expires > request.time;
     }
     function member(r) {
-      let path = /databases/$(database)/documents/rooms/$(r)/members/$(request.auth.uid);
-      return active(r) && exists(path) && get(path).data.get('active',true) == true;
+      let p = /databases/$(database)/documents/rooms/$(r)/members/$(request.auth.uid);
+      return active(r) && !removed(r,'members',uid()) && exists(p) && get(p).data.get('active',true) == true;
+    }
+    function marker(r) {
+      let d=request.resource.data;
+      return command(r) && d.keys().hasOnly(['actor','uid','deletedAtMs','deleted_at_ms'])
+        && d.actor=='desktop_command' && d.uid==uid() && d.deletedAtMs is int && d.deletedAtMs>0 && d.get('deleted_at_ms',d.deletedAtMs)==d.deletedAtMs;
+    }
+    match /room_deletions/{r} {
+      allow get: if signed() && r.matches('^[0-9a-f]{64}$');
+      allow create: if marker(r);
+      match /{t}/{key} {
+        allow get: if (signed() && t == 'members' && key == uid()) || member(r) || command(r);
+        allow list: if t in ['entries','codes','members'] && (member(r) || command(r));
+        allow create: if t in ['entries','members','codes'] && marker(r);
+      }
     }
     match /rooms/{room} {
-      allow list: if false;
-      // SHA-256 of the invite is a bearer capability. Never publish room paths.
       allow get: if signed() && room.matches('^[0-9a-f]{64}$');
-      allow create: if signed() && room.matches('^[0-9a-f]{64}$')
+      allow create: if signed() && room.matches('^[0-9a-f]{64}$') && !gone(room)
         && request.resource.data.keys().hasOnly(['owner','expires','mode'])
         && request.resource.data.mode in ['DRILL','REAL']
         && request.resource.data.owner == uid()
         && request.resource.data.expires is timestamp
         && request.resource.data.expires > request.time
         && request.resource.data.expires <= request.time + duration.value(73,'h');
-      allow update, delete: if false;
+      allow delete: if command(room) && gone(room);
       match /members/{user} {
-        allow create, update: if signed() && user == uid()
+        allow create, update: if signed() && user == uid() && !gone(room) && !removed(room,'members',user)
           && getAfter(root(room)).data.expires > request.time
           && request.resource.data.keys().hasOnly(['uid','active']) && request.resource.data.uid == uid()
           && request.resource.data.get('active',true) is bool;
-        allow delete: if member(room) && user == uid() && get(root(room)).data.mode == 'DRILL';
-        allow read: if member(room);
+        allow delete: if command(room) && (gone(room) || removed(room,'members',user));
+        allow read: if member(room) || command(room);
       }
       match /entries/{id} {
         function ownPath() {
           return signed() && id.matches('^'+uid()+'_(live|profile|chat_[a-f0-9-]{36}|pin_[0-9]{1,19}|(site|sector)_[a-f0-9-]{36})$');
         }
+        function validCode(d) {
+          return !(d.kind in ['site','sector']) || (
+            d.entityKey is string &&
+            ((d.kind=='sector' && d.entityKey.matches('^[A-Z]{1,3}$')) ||
+             (d.kind=='site' && d.entityKey.matches('^[A-Z]{1,3}-[1-9][0-9]{0,4}[a-z]?$'))) &&
+            !removed(room,'codes',d.entityKey) && !removed(room,'codes',d.entityKey.split('-')[0]));
+        }
         function valid() {
           let d = request.resource.data;
-          return member(room) && ownPath()
-            && d.keys().hasOnly(['owner','kind','body','time','updated','expires','active'])
+          return member(room) && !removed(room,'entries',id)
+            && d.keys().hasOnly(['owner','kind','body','time','updated','expires','active','entityKey','updated_at_ms','updatedBy'])
+            && d.get('updated_at_ms',d.time) == d.time && d.get('updatedBy',uid()) == uid()
             && d.get('active',true) is bool && (d.get('active',true) || d.kind in ['live','profile'])
-            && d.owner == uid() && d.kind in ['profile','live','chat','pin','site','sector']
-            && id.matches('^'+uid()+'_'+d.kind+'(_[0-9a-f-]+)?$')
+            && d.kind in ['profile','live','chat','pin','site','sector'] && validCode(d)
+            && id.matches('^'+d.owner+'_'+d.kind+'(_[0-9a-f-]+)?$')
             && d.body is string && d.body.size() > 0 && d.body.size() <= 20000
             && d.time is int && d.time > 0 && d.time <= request.time.toMillis() + 300000
             && (d.kind != 'live' || (d.time >= request.time.toMillis()-30000 && d.time <= request.time.toMillis()+5000))
@@ -49,13 +85,28 @@ service cloud.firestore {
               get(root(room)).data.get('mode','REAL') != 'DRILL'
                 ? d.expires == null : d.expires == get(root(room)).data.expires);
         }
-        allow get, list: if member(room);
-        allow create: if valid();
-        allow update: if valid() && resource.data.owner == uid() && resource.data.kind == request.resource.data.kind;
-        // No room owner override. Missing documents are handled by a client transaction.
-        allow delete: if member(room) && ownPath()
-          && get(root(room)).data.get('mode','') == 'DRILL'
-          && resource.data.owner == request.auth.uid;
+        allow get, list: if member(room) || command(room);
+        function authorWrite() {
+          return ownPath() && request.resource.data.owner == uid();
+        }
+        function commandEdit() {
+          let d = request.resource.data;
+          return d.kind in ['sector','site'] && command(room)
+            && d.updatedBy == uid() && d.updated_at_ms == d.time && d.time > resource.data.time
+            && d.entityKey == resource.data.entityKey && d.active == true;
+        }
+        allow create: if authorWrite() && valid();
+        allow update: if (authorWrite() || commandEdit()) && valid()
+          && resource.data.owner == request.resource.data.owner && resource.data.kind == request.resource.data.kind
+          && (!('entityKey' in resource.data) || resource.data.entityKey==request.resource.data.entityKey);
+        // BASE, CLUE, HAZARD and OTHER use the same immutable owner_pin_number ID.
+        // Check the path even on an idempotent retry after the document is gone.
+        function pointEntry() { return id.matches('^.+_pin_[0-9]{1,19}$'); }
+        function authorizedRemoval() {
+          return command(room) && (gone(room) || removed(room,'entries',id));
+        }
+        allow delete: if pointEntry() && authorizedRemoval();
+        allow delete: if !pointEntry() && authorizedRemoval();
       }
     }
   }

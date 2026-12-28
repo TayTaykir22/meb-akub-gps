@@ -129,50 +129,109 @@ class TeamSyncRepository(private val app: FieldApp) {
     private val removed = MutableSharedFlow<Set<String>>()
     val deletedSites = removed.asSharedFlow()
 
-    private fun userId() = if (configured) auth.currentUser?.uid else null
+    val mesh = MeshBridge(app)
+    val route = MutableStateFlow(Pathway.OFF)
+    val saved = dao.saved().stateIn(scope, SharingStarted.Eagerly, emptyList())
+    private val coordinator = RoomSyncCoordinator(scope) { flush() }
+    private val listeners = mutableListOf<ListenerRegistration>()
+    private var listening = ""
+
+    private fun userId() = identity.value
+
+    private fun cachedUid() = if (configured) auth.currentUser?.uid else null
+
+    private suspend fun cloudUid(): String =
+        cachedUid() ?: requireNotNull(auth.signInAnonymously().await().user).uid
 
     fun active() = operation.value?.active(current.value, userId()) == true
+
+    private suspend fun stage(
+        id: String,
+        key: String,
+        kind: String,
+        packet: Packet,
+        time: Long = System.currentTimeMillis(),
+    ) {
+        val uid = requireNotNull(userId())
+        app.db.requireActive(id, uid)
+        val revision = if (kind == "sector" || kind == "site")
+            maxOf(time, (dao.entry(id, key)?.time ?: 0L) + 1) else time
+        val row = Entry(id, key, "self", kind, json.toJson(packet), revision)
+        require(decode(row) != null)
+        dao.stage(row, uid)
+    }
 
     suspend fun insert(data: Dataset, expectedRoom: String = current.value) {
         app.db.withTransaction {
             if (expectedRoom != current.value) throw InactiveRoom()
-            app.db.storeMission(data, expectedRoom, userId())
+            val uid = userId()
+            val active = dao.operation(expectedRoom)?.active(expectedRoom, uid) == true
+            app.db.storeMission(data.copy(pins = emptyList()), expectedRoom, uid)
+            val p = profile.value
+            data.pins.forEach { pin ->
+                val own =
+                    pin.copy(
+                        roomId = expectedRoom.takeIf { active },
+                        creatorUid = uid.takeIf { active },
+                        id = 0,
+                    )
+                val n = app.dao.add(own)
+                if (active && pin.kind != Kind.TEAM)
+                    stage(expectedRoom, "pin_$n", "pin", Packet(p, pin = own.copy(id = n)))
+            }
+            data.shapes
+                .filter { it.path.stage != null }
+                .forEach { shape ->
+                    val path = requireNotNull(dao.sector(shape.path.uid))
+                    stage(
+                        expectedRoom,
+                        "sector_" + path.uid,
+                        "sector",
+                        Packet(p, sector = shape.copy(path = path)),
+                    )
+                }
+            data.sites.forEach { site ->
+                stage(expectedRoom, "site_" + site.id, "site", Packet(p, site = dao.site(site.id)))
+            }
         }
+        schedule()
     }
 
-    suspend fun save(site: Worksite, editing: Boolean): Worksite =
-        app.db.withTransaction { app.db.saveWorksite(site, current.value, userId(), editing) }
+    suspend fun save(site: Worksite, editing: Boolean): Worksite {
+        val result =
+            app.db.withTransaction {
+                val id = current.value
+                val saved = app.db.saveWorksite(site, id, userId(), editing)
+                stage(
+                    id,
+                    "site_" + site.id,
+                    "site",
+                    Packet(profile.value, site = saved),
+                    saved.modified,
+                )
+                saved
+            }
+        schedule()
+        return result
+    }
 
-    suspend fun changeStage(path: Path): Path =
+    suspend fun changeStage(path: Path) {
         app.db.withTransaction {
             val id = current.value
             app.db.requireActive(id, userId())
             val old = requireNotNull(dao.sector(path.uid))
             require(old.roomId == id)
-            old.copy(stage = Stage.entries[(old.stage!!.ordinal + 1) % 3]).also {
-                app.dao.update(it)
-            }
+            val next = old.copy(stage = Stage.entries[(old.stage!!.ordinal + 1) % 3])
+            app.dao.update(next)
+            val points = app.dao.allVertices().filter { it.pathId == path.uid }.map { it.point }
+            stage(
+                id,
+                "sector_" + path.uid,
+                "sector",
+                Packet(profile.value, sector = Shape(next, points)),
+            )
         }
-
-    suspend fun erase(request: DrillRemoval): Boolean {
-        val result =
-            mutex.withLock {
-                if (
-                    current.value != request.room ||
-                        request.track != null && app.gps.recording.value == request.track
-                )
-                    return false
-                try {
-                    app.db.eraseDrill(request, userId())
-                } catch (e: IllegalArgumentException) {
-                    app.gps.error.value =
-                        "Silme yetkisi veya bağlı kayıtlar değişti • Listeyi kontrol edin"
-                    return false
-                }
-            }
         schedule()
-        removed.emit(result)
-        return true
     }
 
     val code = MutableStateFlow(prefs.getString("code", "").orEmpty())
@@ -189,172 +248,88 @@ class TeamSyncRepository(private val app: FieldApp) {
     val sharing = MutableStateFlow(false)
     val notice = MutableStateFlow("")
     val liveStatus = MutableStateFlow("")
-    private val connected = MutableStateFlow("")
-    private val reconnect = MutableStateFlow(0)
     val entries =
         current
             .flatMapLatest { id ->
                 if (id.isEmpty()) flowOf(emptyList())
                 else
                     dao.entries(id)
-                        .map { list -> list.mapNotNull(::decode) }
+                        .map { list ->
+                            list.mapNotNull(::decode).distinctBy { d ->
+                                val p = d.packet
+                                when (d.row.kind) {
+                                    "sector" -> "sector:" + p.sector?.path?.name
+                                    "site" -> "site:" + p.site?.code
+                                    "chat" ->
+                                        "chat:" +
+                                            d.row.time +
+                                            ":" +
+                                            p.message +
+                                            ":" +
+                                            p.profile.name
+                                    else -> d.row.key
+                                }
+                            }
+                        }
                         .onStart { emit(emptyList()) }
             }
             .stateIn(scope, SharingStarted.Eagerly, emptyList())
     val queued = current.flatMapLatest { dao.count(it) }.stateIn(scope, SharingStarted.Eagerly, 0)
 
     fun start() {
-        scope.launch {
-            current.collectLatest { id ->
-                if (id.isEmpty()) return@collectLatest
-                while (isActive) {
-                    val remaining = (dao.operation(id)?.expires ?: 0) - System.currentTimeMillis()
-                    if (remaining <= 0) {
-                        if (sharing.value) stopSharing()
-                        notice.value = "Oda süresi doldu • Yeni oda açın"
-                        break
-                    }
-                    delay(minOf(remaining, 60000))
-                }
-            }
-        }
-        if (!configured) return
-        auth.addAuthStateListener { identity.value = it.currentUser?.uid }
+        identity.value = prefs.getString("fieldUid", null) ?: cachedUid()
         scope.launch {
             val old = prefs.getString("broadcastRoom", null)
             if (!old.isNullOrBlank() && !sharing.value) revoke(old)
-            combine(online, current, reconnect) { on, id, _ -> on to id }
-                .collectLatest { (on, id) ->
-                    connected.value = ""
-                    if (!on) {
-                        notice.value = "Çevrimdışı • Değişiklikler cihazda"
-                        return@collectLatest
-                    }
-                    if (id.isEmpty()) {
-                        flush()
-                        return@collectLatest
-                    }
-                    while (isActive && id == current.value) {
-                        notice.value = "Odaya bağlanılıyor"
-                        val ok = flush()
-                        if (connected.value == id) {
-                            val failure = CompletableDeferred<Unit>()
-                            val snapshots =
-                                kotlinx.coroutines.channels.Channel<QuerySnapshot>(
-                                    kotlinx.coroutines.channels.Channel.CONFLATED
-                                )
-                            val reg =
-                                roomRef(id).collection("entries").addSnapshotListener(
-                                    MetadataChanges.INCLUDE
-                                ) { snapshot, error ->
-                                    if (error != null) {
-                                        failure.complete(Unit)
-                                        return@addSnapshotListener
-                                    }
-                                    if (
-                                        snapshot == null ||
-                                            snapshot.metadata.isFromCache ||
-                                            snapshot.metadata.hasPendingWrites()
-                                    )
-                                        return@addSnapshotListener
-                                    snapshots.trySend(snapshot)
-                                }
-                            val consumer = launch {
-                                val uid = auth.currentUser?.uid
-                                for (snapshot in snapshots) {
-                                    val rows =
-                                        snapshot.documents.mapNotNull { doc ->
-                                            val owner =
-                                                doc.getString("owner") ?: return@mapNotNull null
-                                            if (owner == uid) return@mapNotNull null
-                                            val entry =
-                                                Entry(
-                                                    id,
-                                                    doc.id,
-                                                    owner,
-                                                    doc.getString("kind") ?: return@mapNotNull null,
-                                                    doc.getString("body") ?: return@mapNotNull null,
-                                                    doc.getLong("time") ?: return@mapNotNull null,
-                                                    inactive = doc.getBoolean("active") == false,
-                                                )
-                                            if (entry.inactive == true || decode(entry) != null)
-                                                entry
-                                            else null
-                                        }
-                                    app.db.withTransaction {
-                                        if (current.value == id) {
-                                            val previous = dao.remote(id).associateBy { it.key }
-                                            val keep = rows.mapTo(mutableSetOf()) { it.key }
-                                            if (dao.operation(id)?.mode == OperationMode.DRILL)
-                                                (previous.keys - keep).forEach {
-                                                    dao.remove(id, it)
-                                                }
-                                            rows
-                                                .filter { it.key in keep && previous[it.key] != it }
-                                                .forEach { dao.put(it) }
-                                        }
-                                    }
-                                }
-                            }
-                            try {
-                                if (ok) notice.value = "Oda bağlı"
-                                val remaining =
-                                    (dao.operation(id)?.expires ?: 0) - System.currentTimeMillis()
-                                if (remaining > 0) withTimeoutOrNull(remaining) { failure.await() }
-                            } finally {
-                                reg.remove()
-                                snapshots.close()
-                                consumer.cancel()
-                                connected.value = ""
-                            }
-                        }
-                        if ((dao.operation(id)?.expires ?: 0) <= System.currentTimeMillis()) {
-                            notice.value = "Oda süresi doldu"
-                            stopSharing()
-                            break
-                        }
-                        notice.value = "Bağlantı kurulamadı • Kodu ve yetkileri kontrol edin"
-                        delay(30000)
-                    }
-                }
+            coordinator.start()
+            launch { watchSaved() }
+            online.collect { coordinator.signal() }
         }
+        WorkManager.getInstance(app)
+            .enqueueUniquePeriodicWork(
+                "akub-room-cache",
+                ExistingPeriodicWorkPolicy.KEEP,
+                PeriodicWorkRequestBuilder<SyncWorker>(15, java.util.concurrent.TimeUnit.MINUTES)
+                    .build(),
+            )
     }
 
-    suspend fun enter(
-        raw: String,
-        create: Boolean,
-        name: String,
-        role: String,
-        mode: OperationMode? = null,
-        passcode: String? = null,
-    ) =
+    suspend fun enter(raw: String, name: String, role: String) =
         mutex.withLock {
-            if (create && !validCreationCode(passcode)) {
-                app.gps.error.value = "Hatalı oda oluşturma şifresi."
-                return@withLock
-            }
             val codeValue = raw.trim().uppercase(java.util.Locale.ROOT)
-            val id = roomKey(codeValue)
+            val h = roomKey(codeValue)
             require(name.isNotBlank() && role in roles && current.value.isEmpty())
-            if (dao.pending().any { it.room == id && it.kind == "leave" }) {
-                app.gps.error.value = "Önce çevrimiçi olarak önceki ayrılma işlemini tamamlayın"
-                return
+            notice.value = "Oda doğrulanıyor…"
+            try {
+                require(configured && online.value)
+                val op = withTimeout(20000) {
+                    val uid = cloudUid()
+                    require(dao.marks(h).none { it.type == "room" || it.member(uid) })
+                    val tomb = cloudRevocations(h, uid)
+                    if (tomb.isNotEmpty()) {
+                        apply(h,uid,tomb,emptyList())
+                        error("Üyelik kaldırıldı")
+                    }
+                    join(Operation(h, codeValue, false, 0), uid)
+                }
+                val member = requireNotNull(op.memberUid)
+                dao.discard(h, "leave")
+                dao.operation(op)
+                prefs
+                    .edit()
+                    .putString("room", h)
+                    .putString("code", codeValue)
+                    .putString("fieldUid", member)
+                    .apply()
+                identity.value = member
+                code.value = codeValue
+                current.value = h
+                update(name, role, profile.value.status)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                notice.value = "Oda doğrulanamadı • Kod, bağlantı, üyelik ve süreyi kontrol edin"
+                app.gps.error.value = notice.value
             }
-            require(create == (mode != null))
-            val op =
-                Operation(
-                    id,
-                    codeValue,
-                    create,
-                    System.currentTimeMillis() + ROOM_LIFE,
-                    mode = mode,
-                    creationApproved = create,
-                )
-            dao.operation(op)
-            prefs.edit().putString("room", id).putString("code", codeValue).apply()
-            code.value = codeValue
-            current.value = id
-            update(name, role, profile.value.status)
         }
 
     suspend fun update(name: String, role: String, status: String) {
@@ -381,71 +356,8 @@ class TeamSyncRepository(private val app: FieldApp) {
         )
     }
 
-    suspend fun share(pin: Pin, enable: Boolean) =
-        publish("pin_" + pin.id, "pin", Packet(profile.value, pin = pin), enable)
-
-    suspend fun share(site: Worksite, enable: Boolean) =
-        publish("site_" + site.id, "site", Packet(profile.value, site = site), enable)
-
-    suspend fun share(shape: Shape, enable: Boolean) =
-        publish("sector_" + shape.path.uid, "sector", Packet(profile.value, sector = shape), enable)
-
-    private suspend fun publish(key: String, kind: String, packet: Packet, enable: Boolean) {
-        val id = current.value
-        val accepted =
-            app.db.withTransaction {
-                val uid = userId() ?: throw InactiveRoom()
-                val op = app.db.requireActive(id, uid)
-                if (id != current.value) throw InactiveRoom()
-                val own =
-                    when {
-                        packet.site != null ->
-                            dao.site(packet.site.id) == packet.site &&
-                                packet.site.creatorUid == uid &&
-                                dao.sector(packet.site.sector)?.roomId == id
-                        packet.sector != null ->
-                            dao.sector(packet.sector.path.uid) == packet.sector.path &&
-                                packet.sector.path.creatorUid == uid &&
-                                packet.sector.path.roomId == id
-                        packet.pin != null ->
-                            app.dao.pin(packet.pin.id) == packet.pin &&
-                                packet.pin.roomId == id &&
-                                packet.pin.creatorUid == uid
-                        else -> false
-                    }
-                if (!own) return@withTransaction false
-                if (enable) {
-                    val row =
-                        Entry(
-                            id,
-                            key,
-                            "self",
-                            kind,
-                            json.toJson(packet),
-                            System.currentTimeMillis(),
-                        )
-                    if (decode(row) == null) return@withTransaction false
-                    dao.stage(row, uid)
-                } else {
-                    if (op.mode != OperationMode.DRILL) return@withTransaction false
-                    dao.queueRemoval(id, key, uid)
-                }
-                true
-            }
-        if (accepted) schedule()
-        else app.gps.error.value = "Paylaşım değişmedi • Oda, yetki ve kayıt boyutunu kontrol edin"
-    }
-
     private suspend fun send(key: String, kind: String, packet: Packet) {
-        val id = current.value
-        require(id.isNotEmpty() && kind in listOf("profile", "chat"))
-        if ((dao.operation(id)?.expires ?: 0) <= System.currentTimeMillis()) {
-            app.gps.error.value = "Oda süresi doldu"
-            return
-        }
-        val row = Entry(id, key, "self", kind, json.toJson(packet), System.currentTimeMillis())
-        require(decode(row) != null)
-        dao.stage(row, userId())
+        app.db.withTransaction { stage(current.value, key, kind, packet) }
         schedule()
     }
 
@@ -459,103 +371,115 @@ class TeamSyncRepository(private val app: FieldApp) {
     }
 
     suspend fun revoke(id: String) {
-        if (id.isBlank() || !configured) return
-        if (dao.operation(id) != null) dao.enqueue(Pending(id, "live", "stop", actor = userId()))
-        if (prefs.getString("broadcastRoom", null) == id)
-            prefs.edit().remove("broadcastRoom").apply()
+        if (id.isBlank()) return
+        app.db.withTransaction {
+            if (dao.operation(id) != null) {
+                dao.remove(id, "live")
+                dao.enqueue(Pending(id, "live", "stop", actor = userId()))
+            }
+        }
+        prefs.edit().remove("broadcastRoom").apply()
         schedule()
+    }
+
+    private fun disconnect() {
+        stopSharing()
+        listeners.forEach { it.remove() }
+        listeners.clear()
+        listening = ""
+        mesh.close()
+        current.value = ""
+        code.value = ""
+        route.value = Pathway.OFF
+        prefs.edit().remove("room").remove("code").remove("broadcastRoom").apply()
     }
 
     suspend fun leave() =
         mutex.withLock {
-            val id = current.value
-            if (id.isBlank()) return
-            val op = dao.operation(id)
-            sharing.value = false
-            app.stopService(Intent(app, LocationSharingService::class.java))
-            app.db.withTransaction {
-                current.value = ""
-                if (configured && op?.joined == true) {
-                    dao.enqueue(Pending(id, "live", "stop", actor = op.memberUid))
-                    dao.enqueue(Pending(id, "leave", "leave", actor = op.memberUid))
-                } else dao.cancelPending(id)
-            }
-            code.value = ""
-            prefs.edit().remove("room").remove("code").remove("broadcastRoom").apply()
+            val h = current.value
+            if (h.isBlank()) return@withLock
+            revoke(h)
+            dao.enqueue(Pending(h, "leave", "leave", actor = userId()))
+            disconnect()
             schedule()
         }
 
-    private fun schedule() {
+    // Keep the lobby current even when there is no active room and no queued write.
+    private suspend fun watchSaved() {
         if (!configured) return
-        val request =
-            OneTimeWorkRequestBuilder<SyncWorker>()
-                .setConstraints(
-                    Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
-                )
-                .build()
-        WorkManager.getInstance(app)
-            .enqueueUniqueWork("akub-outbox", ExistingWorkPolicy.APPEND_OR_REPLACE, request)
-        if (online.value) scope.launch { flush() }
+        saved.collectLatest { rooms ->
+            val handles = mutableListOf<ListenerRegistration>()
+            try {
+                for (op in rooms) {
+                    val h = op.room
+                    val uid = op.memberUid ?: continue
+                    if (cachedUid() != uid) continue
+                    val root = store.collection("room_deletions").document(h)
+                    fun watch(ref: DocumentReference, type: String) {
+                        handles += ref.addSnapshotListener(MetadataChanges.INCLUDE) { doc, err ->
+                            if (err != null || doc == null || doc.metadata.isFromCache || doc.metadata.hasPendingWrites()) return@addSnapshotListener
+                            scope.launch {
+                                mutex.withLock {
+                                    if (dao.operation(h)?.memberUid != uid) return@withLock
+                                    if (type == "parent") {
+                                        if (!doc.exists() && op.ownerUid != null && dao.pending().none { it.room == h && it.kind !in listOf("leave","stop") })
+                                            apply(h,uid,listOf(Tombstone(h,"room",h,System.currentTimeMillis())),emptyList())
+                                    } else marker(h,type,doc)?.let { apply(h,uid,listOf(it),emptyList()) }
+                                }
+                            }
+                        }
+                    }
+                    watch(root,"room")
+                    watch(root.collection("members").document(uid),"member")
+                    watch(roomRef(h),"parent")
+                }
+                awaitCancellation()
+            } finally { handles.forEach { it.remove() } }
+        }
     }
 
-    fun retry() {
-        reconnect.value++
-        schedule()
+    private fun schedule() {
+        coordinator.signal()
+        WorkManager.getInstance(app)
+            .enqueueUniqueWork(
+                "akub-outbox",
+                ExistingWorkPolicy.KEEP,
+                OneTimeWorkRequestBuilder<SyncWorker>()
+                    .setBackoffCriteria(
+                        BackoffPolicy.EXPONENTIAL,
+                        15,
+                        java.util.concurrent.TimeUnit.SECONDS,
+                    )
+                    .build(),
+            )
     }
 
     private fun roomRef(id: String) = store.collection("rooms").document(id)
 
     private suspend fun join(op: Operation, uid: String): Operation {
         val ref = roomRef(op.room)
-        val confirmed =
-            store
-                .runTransaction { tx ->
-                    val snap = tx.get(ref)
-                    val exp =
-                        if (!snap.exists()) {
-                            require(
-                                op.creator &&
-                                    op.creationApproved == true &&
-                                    !op.joined &&
-                                    op.mode != null
-                            )
-                            tx.set(
-                                ref,
-                                mapOf(
-                                    "owner" to uid,
-                                    "mode" to op.mode.name,
-                                    "expires" to
-                                        com.google.firebase.Timestamp(java.util.Date(op.expires)),
-                                ),
-                            )
-                            op.expires
-                        } else {
-                            if (op.creator)
-                                require(
-                                    snap.getString("owner") == uid &&
-                                        snap.getString("mode") == op.mode?.name
-                                )
-                            requireNotNull(snap.getTimestamp("expires")).toDate().time
-                        }
-                    require(exp > System.currentTimeMillis())
-                    tx.set(
-                        ref.collection("members").document(uid),
-                        mapOf("uid" to uid, "active" to true),
-                    )
-                    op.copy(
-                        joined = true,
-                        memberUid = uid,
-                        expires = exp,
-                        ownerUid =
-                            if (snap.exists()) requireNotNull(snap.getString("owner")) else uid,
-                        mode =
-                            if (snap.exists())
-                                snap.getString("mode")?.let { OperationMode.valueOf(it) }
-                            else op.mode,
-                    )
-                }
-                .await()
-        return confirmed.also { dao.operation(it) }
+        return store
+            .runTransaction { tx ->
+                val snap = tx.get(ref)
+                require(snap.exists())
+                val exp = requireNotNull(snap.getTimestamp("expires")).toDate().time
+                require(exp > System.currentTimeMillis())
+                val mode = OperationMode.valueOf(requireNotNull(snap.getString("mode")))
+                require(op.mode == null || op.mode == mode)
+                tx.set(
+                    ref.collection("members").document(uid),
+                    mapOf("uid" to uid, "active" to true),
+                )
+                op.copy(
+                    creator = false,
+                    joined = true,
+                    memberUid = uid,
+                    expires = exp,
+                    ownerUid = snap.getString("owner"),
+                    mode = mode,
+                )
+            }
+            .await()
     }
 
     private fun document(id: String, uid: String, key: String) =
@@ -567,13 +491,28 @@ class TeamSyncRepository(private val app: FieldApp) {
             "kind" to kind,
             "body" to body,
             "time" to time,
+            "updated_at_ms" to time,
+            "updatedBy" to uid,
             "updated" to FieldValue.serverTimestamp(),
             "active" to true,
             "expires" to
                 if (op.mode == OperationMode.DRILL)
                     com.google.firebase.Timestamp(java.util.Date(op.expires))
                 else null,
-        )
+        ) +
+            when (kind) {
+                "site" ->
+                    mapOf(
+                        "entityKey" to
+                            requireNotNull(json.fromJson(body, Packet::class.java).site).code
+                    )
+                "sector" ->
+                    mapOf(
+                        "entityKey" to
+                            requireNotNull(json.fromJson(body, Packet::class.java).sector).path.name
+                    )
+                else -> emptyMap()
+            }
 
     // A stopped broadcast keeps its document but must no longer expose a live fix.
     private suspend fun deactivate(op: Operation, uid: String, key: String) {
@@ -597,155 +536,334 @@ class TeamSyncRepository(private val app: FieldApp) {
             .await()
     }
 
-    suspend fun flush(): Boolean {
-        if (!configured) return true
-        if (!online.value) return false
-        return mutex.withLock {
-            try {
-                withTimeout(40000) {
-                    val id = current.value
-                    val pending = dao.pending()
-                    if (id.isEmpty() && pending.isEmpty()) return@withTimeout true
-                    val uid =
-                        auth.currentUser?.uid
-                            ?: requireNotNull(auth.signInAnonymously().await().user).uid
-                    // Revocation must not wait for a different room to accept a new invitation.
-                    for (p in pending.filter { it.kind == "stop" }) {
-                        val op = dao.operation(p.room)
-                        if (
-                            op != null &&
-                                op.joined &&
-                                op.expires > System.currentTimeMillis() &&
-                                (p.actor == null || p.actor == uid) &&
-                                (op.memberUid == null || op.memberUid == uid)
-                        )
-                            deactivate(op, uid, "live")
-                        dao.ack(p.room, p.key, p.revision)
-                    }
-                    if (
-                        id.isNotBlank() &&
-                            connected.value != id &&
-                            (dao.operation(id)?.expires ?: 0) > System.currentTimeMillis()
-                    ) {
-                        val op = dao.operation(id) ?: return@withTimeout false
-                        join(op, uid)
-                        if (current.value == id) connected.value = id
-                    }
-                    for (p in pending) {
-                        if (p.kind == "stop") continue
-                        val op = dao.operation(p.room)
-                        if (op == null || op.expires <= System.currentTimeMillis()) {
-                            dao.ack(p.room, p.key, p.revision)
-                            continue
-                        }
-                        if (!op.joined) continue
-                        if (p.actor != null && p.actor != uid) {
-                            notice.value = "Eşitleme için önceki kullanıcı oturumu gerekli"
-                            return@withTimeout false
-                        }
-                        val ref = document(p.room, uid, p.key)
-                        when (p.kind) {
-                            "leave" -> {
-                                deactivate(op, uid, "profile")
-                                roomRef(p.room)
-                                    .collection("members")
-                                    .document(uid)
-                                    .set(mapOf("uid" to uid, "active" to false))
-                                    .await()
-                                dao.operation(op.copy(joined = false))
+    private suspend fun apply(h: String, uid: String, marks: List<Tombstone>, rows: List<Entry>, absent: Set<String>? = null) {
+        val before =
+            if (marks.isNotEmpty() || absent != null) dao.snapshotSites().map { it.id }.toSet() else emptySet()
+        val closed =
+            app.db.withTransaction {
+                if (app.db.applyMarks(h, uid, marks)) return@withTransaction true
+                val all = dao.marks(h)
+                if (!absent.isNullOrEmpty()) dao.prune(h,uid,absent,all)
+                for (incoming in rows) {
+                    val author = incoming.owner
+                    if (incoming.room != h || author == "self" ||
+                        !incoming.key.startsWith(author + "_") || blocked(incoming, uid, all)) continue
+                    // A command edit retains the original author's Firestore key.
+                    val row = if (author == uid) {
+                        if (incoming.kind != "sector" && incoming.kind != "site") continue
+                        incoming.copy(owner = "self", key = incoming.key.removePrefix(uid + "_"))
+                    } else incoming
+                    if ((dao.entry(h, row.key)?.time ?: 0) >= row.time) continue
+                    val decoded = decode(row)
+                    if (row.inactive == true || decoded != null) {
+                        val sector = decoded?.packet?.sector
+                        if (sector != null && sector.path.roomId == h) {
+                            val existing = dao.sector(sector.path.uid)
+                            if (
+                                existing == null &&
+                                    app.dao.allPaths().none {
+                                        it.roomId == h && it.name == sector.path.name
+                                    }
+                            ) {
+                                app.dao.importData(
+                                    Dataset(
+                                        shapes =
+                                            listOf(
+                                                sector.copy(
+                                                    path = sector.path.copy(creatorUid = author)
+                                                )
+                                            )
+                                    )
+                                )
+                            } else if (existing?.roomId == h && existing.creatorUid == author) {
+                                app.dao.update(existing.copy(stage = sector.path.stage))
+                                app.dao.clearSectorVertices(existing.uid)
+                                app.dao.append(sector.points.map { Vertex(existing.uid, it) })
                             }
-                            "erase" ->
-                                if (
-                                    op.permitsDeletion(p.room, uid, p.actor) &&
-                                        p.key.matches(
-                                            Regex("(pin_[0-9]{1,19}|(sector|site)_[a-f0-9-]{36})")
-                                        )
-                                ) {
-                                    store
-                                        .runTransaction { tx ->
-                                            val doc = tx.get(ref)
-                                            if (doc.exists()) {
-                                                require(doc.getString("owner") == uid)
-                                                tx.delete(ref)
-                                            }
-                                            true
-                                        }
-                                        .await()
-                                }
-                            // v3 requests have no proven author. Never replay an owner override.
-                            "eraseRemote",
-                            "delete" -> Unit
-                            "pin",
-                            "site",
-                            "sector",
-                            "profile",
-                            "chat" ->
-                                dao.entry(p.room, p.key)?.let { row ->
-                                    if (row.owner == "self")
-                                        ref.set(fields(uid, p.kind, row.body, row.time, op)).await()
-                                }
                         }
-                        dao.ack(p.room, p.key, p.revision)
+                        decoded?.packet?.site?.let { site ->
+                            val old = dao.site(site.id)
+                            if (old != null && old.creatorUid == author && dao.sector(old.sector)?.roomId == h)
+                                dao.updateSite(site.copy(creatorUid = author, sector = old.sector))
+                        }
+                        if (author == uid) dao.discard(h, row.key)
+                        dao.put(row)
                     }
-                    true
                 }
-            } catch (e: TimeoutCancellationException) {
-                false
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                notice.value = "Eşitleme bekliyor • Oda kodu, erişim veya ağ hatası"
                 false
             }
+        if (before.isNotEmpty()) removed.emit(before - dao.snapshotSites().map { it.id }.toSet())
+        if (closed && h == current.value) {
+            disconnect()
+            notice.value = "Oda veya üyelik komuta merkezi tarafından kaldırıldı"
         }
     }
 
-    suspend fun broadcast(id: String, b: Broadcast): Boolean {
-        if (
-            !configured ||
-                !online.value ||
-                !sharing.value ||
-                id != connected.value ||
-                id != room.value
+    private fun marker(h: String, kind: String, d: DocumentSnapshot): Tombstone? {
+        val time = d.getLong("deleted_at_ms") ?: d.getLong("deletedAtMs") ?: return null
+        return Tombstone(
+            h,
+            if (kind == "codes") if ('-' in d.id) "worksite" else "sector" else kind,
+            d.id,
+            time,
         )
-            return false
-        val op = dao.operation(id) ?: return false
-        val uid = auth.currentUser?.uid ?: return false
-        val body = json.toJson(Packet(profile.value.copy(battery = b.battery), location = b))
-        // Transactions require a connection. No coordinate is appended to the durable outbox.
-        return try {
-            withTimeout(12000) {
-                store
-                    .runTransaction { tx ->
-                        check(
-                            sharing.value &&
-                                current.value == id &&
-                                online.value &&
-                                System.currentTimeMillis() - b.point.time in -5000..20000
-                        )
-                        tx.set(
-                            document(id, uid, "live"),
-                            fields(uid, "live", body, b.point.time, op),
-                        )
-                        true
-                    }
-                    .await()
+    }
+
+    private fun readDoc(h: String, d: DocumentSnapshot): Entry? {
+        val e =
+            Entry(
+                h,
+                d.id,
+                d.getString("owner") ?: return null,
+                d.getString("kind") ?: return null,
+                d.getString("body") ?: return null,
+                d.getLong("updated_at_ms") ?: d.getLong("time") ?: return null,
+                d.getBoolean("active") == false,
+            )
+        if (e.inactive == true) return e
+        val p = decode(e)?.packet ?: return null
+        val code = d.getString("entityKey")
+        return e.takeIf { code == null || code == (p.site?.code ?: p.sector?.path?.name) }
+    }
+
+    private fun unlisten() {
+        listeners.forEach { it.remove() }
+        listeners.clear()
+        listening = ""
+    }
+
+    private fun listen(h: String, uid: String) {
+        unlisten()
+        listening = h
+        fun accept(ms: List<Tombstone>, rows: List<Entry>) {
+            scope.launch {
+                mutex.withLock { if (current.value == h && listening == h) apply(h, uid, ms, rows) }
             }
-        } catch (e: TimeoutCancellationException) {
-            false
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            false
         }
+        fun failed() {
+            scope.launch {
+                mutex.withLock {
+                    if (listening == h) {
+                        unlisten()
+                        route.value = Pathway.OFF
+                    }
+                }
+            }
+        }
+        val root = store.collection("room_deletions").document(h)
+        for ((ref, type) in
+            listOf(root to "room", root.collection("members").document(uid) to "member")) {
+            listeners +=
+                ref.addSnapshotListener(MetadataChanges.INCLUDE) { doc, err ->
+                    if (err != null) failed()
+                    else if (doc != null && !doc.metadata.isFromCache)
+                        marker(h, type, doc)?.let { accept(listOf(it), emptyList()) }
+                }
+        }
+        for ((table, type) in
+            listOf("codes" to "codes", "members" to "member", "entries" to "entry")) {
+            listeners +=
+                root.collection(table).addSnapshotListener(MetadataChanges.INCLUDE) { snap, err ->
+                    if (err != null) failed()
+                    else if (snap != null && !snap.metadata.isFromCache)
+                        accept(snap.documents.mapNotNull { marker(h, type, it) }, emptyList())
+                }
+        }
+        listeners +=
+            roomRef(h).collection("entries").addSnapshotListener(MetadataChanges.INCLUDE) {
+                snap,
+                err ->
+                if (err != null) failed()
+                else if (
+                    snap != null && !snap.metadata.isFromCache && !snap.metadata.hasPendingWrites()
+                )
+                    scope.launch {
+                        mutex.withLock {
+                            if (current.value != h || listening != h) return@withLock
+                            val ids = snap.documents.mapTo(hashSetOf()) { it.id }
+                            val pending = dao.pending().filter { it.room == h }.map { it.key }.toSet()
+                            // Callbacks can wait behind a commit. Only a direct server-confirmed
+                            // absence can evict a previously uploaded record without a tombstone.
+                            val suspects = dao.rows(h).mapNotNull { row ->
+                                val id = if (row.owner == "self") uid + "_" + row.key else row.key
+                                id.takeIf { it !in ids && row.key !in pending && !row.owner.startsWith("mesh") && row.owner != "radio" }
+                            }
+                            val absent = mutableSetOf<String>()
+                            withTimeoutOrNull(7000) {
+                                for (id in suspects) {
+                                    val doc = try {
+                                        roomRef(h).collection("entries").document(id).get(Source.SERVER).await()
+                                    } catch (_: FirebaseFirestoreException) { continue }
+                                    if (!doc.metadata.isFromCache && !doc.metadata.hasPendingWrites() && !doc.exists())
+                                        absent.add(id)
+                                }
+                            }
+                            apply(h,uid,emptyList(),snap.documents.mapNotNull { readDoc(h,it) },absent)
+                        }
+                    }
+            }
+    }
+
+    private suspend fun cloudRevocations(h: String, uid: String): List<Tombstone> {
+        val root = store.collection("room_deletions").document(h)
+        return listOfNotNull(
+            marker(h, "room", root.get(Source.SERVER).await()),
+            marker(h, "member", root.collection("members").document(uid).get(Source.SERVER).await()),
+        )
+    }
+
+    private suspend fun cloud(op: Operation): Boolean {
+        if (!configured || !online.value) return false
+        return withTimeoutOrNull(20000) {
+            val h = op.room
+            val uid = cloudUid()
+            if (listening != h) {
+                val marks = cloudRevocations(h, uid)
+                if (marks.isNotEmpty()) {
+                    apply(h, uid, marks, emptyList())
+                    return@withTimeoutOrNull true
+                }
+                require(op.memberUid == uid || op.memberUid?.startsWith("local") == true)
+                val joined = join(op, uid)
+                dao.operation(joined)
+                identity.value = uid
+                prefs.edit().putString("fieldUid", uid).apply()
+                listen(h, uid)
+            }
+            val confirmed = dao.operation(h) ?: return@withTimeoutOrNull false
+            for (p in dao.pending().filter { it.room == h }.take(20)) {
+                if (p.actor != null && p.actor != uid && !p.actor.startsWith("local")) continue
+                if (p.kind == "stop") {
+                    deactivate(confirmed, uid, "live")
+                    prefs.edit().remove("cloudLive.$h").apply()
+                } else if (p.kind == "leave") continue
+                else if (p.kind in listOf("site", "sector", "pin", "chat", "profile", "live")) {
+                    val row = dao.entry(h, p.key)
+                    if (row != null && row.owner == "self" && !blocked(row, uid, dao.marks(h))) {
+                        if (
+                            p.kind != "live" ||
+                                (sharing.value &&
+                                    System.currentTimeMillis() - row.time in -5000..25000)
+                        ) {
+                            try {
+                                if (p.kind == "live")
+                                    prefs.edit().putBoolean("cloudLive.$h", true).apply()
+                                val ref = document(h, uid, p.key)
+                                store
+                                    .runTransaction { tx ->
+                                        if (p.kind == "live")
+                                            check(sharing.value && current.value == h)
+                                        val old = tx.get(ref).getLong("time") ?: 0
+                                        if (old < row.time)
+                                            tx.set(
+                                                ref,
+                                                fields(uid, p.kind, row.body, row.time, confirmed),
+                                            )
+                                        true
+                                    }
+                                    .await()
+                            } catch (e: FirebaseFirestoreException) {
+                                if (e.code != FirebaseFirestoreException.Code.PERMISSION_DENIED)
+                                    throw e
+                                notice.value = "Yazma yetkisi veya silme işareti kontrol ediliyor"
+                                continue
+                            }
+                        }
+                    }
+                }
+                dao.ack(h, p.key, p.revision)
+            }
+            true
+        } ?: false
+    }
+
+    private suspend fun departed() {
+        for (p in dao.pending().filter { it.kind == "leave" && it.room != current.value }) {
+            val op = dao.operation(p.room) ?: continue
+            val uid = op.memberUid ?: continue
+            if (op.expires > System.currentTimeMillis()) {
+                if (configured && online.value && uid == cachedUid()) {
+                    deactivate(op, uid, "live")
+                    deactivate(op, uid, "profile")
+                    roomRef(p.room)
+                        .collection("members")
+                        .document(uid)
+                        .set(mapOf("uid" to uid, "active" to false))
+                        .await()
+                } else continue
+            }
+            prefs.edit().remove("cloudLive.${p.room}").apply()
+            dao.ack(p.room, p.key, p.revision)
+            dao.discard(p.room, "live")
+        }
+    }
+
+    suspend fun flush(): Boolean =
+        mutex.withLock {
+            val h = current.value
+            if (dao.pending().any { it.kind == "leave" && it.room != h }) {
+                withTimeoutOrNull(7000) {
+                    try {
+                        departed()
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                    }
+                }
+            }
+            if (h.isBlank()) return@withLock dao.pending().none { it.kind == "leave" }
+            val op = dao.operation(h) ?: return@withLock false
+            if (op.expires <= System.currentTimeMillis()) {
+                notice.value = "Oda süresi doldu"
+                disconnect()
+                return@withLock true
+            }
+            val via =
+                routeSync(
+                    { cloud(op) },
+                    {
+                        mesh.forward(
+                            op,
+                            dao.pending()
+                                .filter { it.room == h }
+                                .mapNotNull { dao.entry(h, it.key) },
+                            sharing.value,
+                        ) {
+                            apply(h, op.memberUid.orEmpty(), emptyList(), it)
+                        }
+                    },
+                )
+            if (h != current.value) return@withLock true
+            if (via != Pathway.CLOUD) unlisten()
+            if (via != Pathway.MESH) mesh.close()
+            route.value = via
+            notice.value = via.title
+            dao.pending().none { it.room == h || it.kind == "leave" }
+        }
+
+    suspend fun broadcast(id: String, b: Broadcast): Boolean {
+        if (!sharing.value || current.value != id || !active()) return false
+        app.db.withTransaction {
+            if (sharing.value)
+                stage(
+                    id,
+                    "live",
+                    "live",
+                    Packet(profile.value.copy(battery = b.battery), location = b),
+                    b.point.time,
+                )
+        }
+        schedule()
+        return true
     }
 }
 
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result {
-        val repo = (applicationContext as FieldApp).sync
-        if (!repo.configured) return Result.success()
-        withTimeoutOrNull(5000) { repo.online.first { it } }
-        return if (repo.flush()) Result.success() else Result.retry()
-    }
+    override suspend fun doWork(): Result =
+        try {
+            if ((applicationContext as FieldApp).sync.flush()) Result.success() else Result.retry()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Result.retry()
+        }
 }

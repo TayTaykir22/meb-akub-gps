@@ -1,4 +1,15 @@
-# AKUB 2.2 • Oda erişimi ve kayıt yetkileri
+# AKUB 2.3 • Harita ve yol tarifi denetimleri
+
+tr.akub.field • 2.3.0 (5) • Room 4
+
+- JVM testleri rota koordinat sırasını, araç ve yaya hizmetlerini, geo bağlantısındaki Türkçe karakterleri, geçersiz GeoJSON yanıtlarını, süre ve mesafe gösterimini ve WGS84 çizgi uzunluğunu kapsar. Önceki testlerle birlikte 23 test geçti.
+- Ağ bağlantısı kapalı Android 37 emülatöründe dört cihaz testi geçti. Konum izni ve örnek GNSS koordinatıyla tam ekran, konuma dönme, haritada nokta seçimi, Yol Tarifi, çevrimdışı hedef, Android Geri ve Rotayı Kapat adımları ayrıca gözlendi. Çevrimdışı denemede temel harita arşivi yüklenmedi. Tam ekrandan çıkarken etkin rota korundu.
+- İki OSRM hizmeti örnek koordinatlarla ayrı ayrı denendi. Sunucular farklı mesafe ve sürelerle geçerli GeoJSON yanıtı verdi. Fiziksel cihazda çevrimiçi sürüş, yaya rotası, sesli navigasyon ve canlı ekip hareketi henüz sınanmadı. GitHub yayını veya Firebase dağıtımı yapılmadı.
+- Tam ekran denemesinden sonra kaydedilmemiş hedeflerin tür etiketi ve Android bağlantı oluşturma yöntemi güncellendi.
+
+---
+
+## AKUB 2.2 • Geçmiş sürüm notları
 
 tr.akub.field • 2.2.0 (4) • Room 4
 

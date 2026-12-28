@@ -1,0 +1,328 @@
+/* Center controls use the map viewport as their containing block. */
+.mapping .tools select {
+  min-width: 112px;
+}
+@container (max-width:460px) {
+  .tools {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr auto;
+  }
+  .tools select {
+    grid-column: 1/-1;
+    width: 100%;
+  }
+  .tools button {
+    padding: 6px 4px;
+  }
+  .mapbuttons {
+    flex-flow: row wrap;
+    max-width: 174px;
+  }
+  .mapbuttons button {
+    width: 32px;
+    height: 32px;
+  }
+  .drawing,
+  .mapnote {
+    width: calc(100% - 16px);
+    max-width: none;
+    justify-content: center;
+    padding: 6px;
+  }
+  .drawing button {
+    padding: 7px;
+  }
+  footer {
+    justify-content: space-between;
+    gap: 4px;
+    font-size: 11px;
+  }
+  footer code {
+    width: 100%;
+    text-align: center;
+  }
+}
+.command-bar,
+.alarm,
+.badge {
+  overflow-wrap: anywhere;
+}
+.command-bar nav {
+  flex-wrap: wrap;
+}
+.command-bar .badge {
+  min-width: 0;
+}
+.responder {
+  display: block;
+  padding: 0;
+  overflow: hidden;
+  margin: 8px 10px;
+}
+.person-toggle {
+  width: 100%;
+  background: transparent;
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) 18px;
+  text-align: left;
+  border: none;
+  gap: 12px;
+  padding: 13px 14px;
+  white-space: normal;
+}
+.person-toggle:focus-visible {
+  outline-offset: -3px;
+}
+.person-toggle svg {
+  color: var(--muted);
+}
+.person-toggle[aria-expanded="true"] {
+  background: #213141;
+}
+.person-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+  color: var(--accent);
+}
+.person-details {
+  display: grid;
+  gap: 10px;
+  padding: 11px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.person-details .sensors {
+  flex-wrap: wrap;
+}
+.person-details .row select {
+  flex: 1;
+}
+.recipient,
+.zone-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.recipient {
+  color: var(--accent);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  justify-content: space-between;
+}
+.recipient button {
+  padding: 2px 8px;
+}
+.hint {
+  margin: 12px 15px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.sectors,
+.coord-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sectors {
+  padding: 12px;
+  max-height: 149px;
+  overflow-y: auto;
+}
+.sectors button,
+.coord-switch button {
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.sectors button,
+.coord-switch button,
+.site-row {
+  background: var(--sar-panel);
+  color: var(--sar-white);
+  border-color: var(--sar-variant);
+}
+.sectors button[aria-pressed="true"],
+.coord-switch button[aria-pressed="true"],
+.inspection .primary {
+  background: var(--sar-amber);
+  color: var(--sar-ink);
+  border-color: var(--sar-amber);
+}
+.zone-info {
+  margin: 0 12px;
+  background: var(--sar-ink);
+  border-left: 3px solid var(--sar-tint);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: var(--sar-labelSize);
+}
+.zone-info > div {
+  flex: 1;
+}
+.zone-info strong,
+.site-row span,
+.classification {
+  color: var(--sar-tint);
+}
+.zone-info small {
+  margin-top: 4px;
+  color: var(--sar-dim);
+}
+.sites {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+}
+.site-row {
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-left: 3px solid var(--sar-tint);
+}
+.site-row:hover,
+.person-toggle:hover,
+.sectors button[aria-pressed="false"]:hover,
+.coord-switch button[aria-pressed="false"]:hover {
+  background: var(--sar-variant);
+}
+.site-row strong {
+  font-size: 16px;
+  color: var(--sar-white);
+}
+.site-row span,
+.classification strong {
+  font-size: var(--sar-labelSize);
+  font-weight: 500;
+}
+.inspection {
+  background: var(--sar-panel);
+  color: var(--sar-white);
+  padding: 12px;
+  gap: 10px;
+  outline: none;
+  grid-template-columns: minmax(0, 1fr);
+  border-radius: 16px;
+  border: none;
+}
+.inspection .return {
+  padding: 4px 0;
+  background: none;
+  border: 0;
+  color: var(--sar-dim);
+}
+.inspection .return:hover {
+  color: var(--sar-white);
+}
+.android-stamp {
+  background: var(--sar-ink);
+  padding: var(--sar-stampPadding);
+  text-align: center;
+  font:
+    16px/1.5 Roboto,
+    "Segoe UI",
+    sans-serif;
+}
+.risks {
+  color: var(--sar-amber);
+  font-weight: 700;
+  margin-bottom: var(--sar-hazardGap);
+}
+.stamp {
+  border: var(--sar-frameWidth) solid var(--sar-tint);
+  position: relative;
+  padding: calc(var(--sar-framePadding) - var(--sar-frameWidth));
+}
+.stamp strong {
+  display: block;
+  color: var(--sar-white);
+  font-size: var(--sar-codeSize);
+  font-weight: 900;
+  line-height: 1.25;
+}
+.stamp div {
+  border-top: var(--sar-divider) solid var(--sar-tint);
+  font-weight: 700;
+  white-space: pre-wrap;
+  text-wrap: balance;
+}
+.stamp.complete::after,
+.sar-label.complete::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.stamp.complete::after {
+  left: 0;
+  right: 0;
+  height: var(--sar-stampStrike);
+  background: var(--sar-tint);
+}
+.classification b {
+  display: block;
+  font-weight: 900;
+  font-size: var(--sar-categorySize);
+  line-height: 1.25;
+}
+.classification strong {
+  display: block;
+  color: inherit;
+}
+.counts {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  font-variant-numeric: tabular-nums;
+}
+.counts small,
+.counts b {
+  display: inline;
+  color: inherit;
+  font: inherit;
+}
+.counts small {
+  margin-right: 4px;
+}
+.coord-switch button {
+  flex: 1;
+  font-size: var(--sar-labelSize);
+}
+.inspection code {
+  color: var(--sar-dim);
+  font-size: var(--sar-labelSize);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.sar-marker {
+  overflow: visible;
+  pointer-events: none;
+}
+.sar-label {
+  display: block;
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform: translate(-50%, -50%);
+  white-space: pre;
+  width: max-content;
+  background: var(--sar-tint);
+  color: var(--sar-ink);
+  padding: 0 0.28em;
+  font:
+    var(--sar-markerSize)/1.3 Roboto,
+    "Segoe UI",
+    sans-serif;
+}
+.sar-marker.leaflet-interactive .sar-label {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.sar-marker:focus-visible .sar-label {
+  outline: 2px solid var(--sar-white);
+}
+.sar-label.complete::after {
+  left: 0;
+  right: 0;
+  background: var(--sar-ink);
+  height: var(--sar-markerStrike);
+}

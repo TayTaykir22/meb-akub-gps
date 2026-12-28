@@ -96,7 +96,7 @@ abstract class FieldDao {
 
     @Query("SELECT * FROM Vertex ORDER BY seq") abstract suspend fun allVertices(): List<Vertex>
 
-    @Insert abstract suspend fun add(pin: Pin)
+    @Insert abstract suspend fun add(pin: Pin): Long
 
     @Insert abstract suspend fun add(report: Report)
 
@@ -104,6 +104,7 @@ abstract class FieldDao {
 
     @Insert abstract suspend fun add(path: Path)
 
+    @Query("DELETE FROM Vertex WHERE pathId=:id") abstract suspend fun clearSectorVertices(id: String)
     @Insert abstract suspend fun append(vertices: List<Vertex>)
 
     @Update abstract suspend fun update(path: Path)
@@ -127,6 +128,9 @@ abstract class FieldDao {
     }
 }
 
+@RenameTable(fromTableName = "Pending", toTableName = "outbox_events")
+class QueueMigration : androidx.room.migration.AutoMigrationSpec
+
 @Database(
     entities =
         [
@@ -139,13 +143,15 @@ abstract class FieldDao {
             Operation::class,
             Entry::class,
             Pending::class,
+            Tombstone::class,
         ],
-    version = 4,
+    version = 5,
     autoMigrations =
         [
             AutoMigration(from = 1, to = 2),
             AutoMigration(from = 2, to = 3),
             AutoMigration(from = 3, to = 4),
+            AutoMigration(from = 4, to = 5, spec = QueueMigration::class),
         ],
 )
 abstract class FieldDb : RoomDatabase() {

@@ -1,12 +1,12 @@
-# MEB AKUB 2.2 • Oda ve kayıt yetkileri
+# MEB AKUB • Oda ve kayıt yetkileri
 
 ## Oda oluşturma ve üyelik
 
-- Tatbikat veya Gerçek Operasyon seçildikten sonra uygulama her oda oluşturma isteğinde şifre sorar. Kod ve QR ile katılma için şifre gerekmez. Şifre cihazdaki kullanıcı arayüzünü sınırlar. APK incelenebilir ve değiştirilmiş bir istemci doğrudan Firestore isteği yapabilir. Firestore kuralları şifre ekranının gösterildiğini doğrulayamaz. Kurumsal erişim için oda oluşturmayı yetkili sunucuya taşıyın veya sunucunun atadığı bir Firebase Auth özel talebini zorunlu kılın.
-- Üyelik ilk kez çevrimiçi doğrulanır. Aynı kullanıcı, oda süresi boyunca çevrimdışı çalışabilir. Süre dolduğunda, oda değiştiğinde, üyelik beklerken veya oturum kimliği eşleşmediğinde sektör çizimi, çalışma alanı ekleme ve düzenleme kapalıdır. Sektör içeren GPX/KML dosyası aynı denetimden geçer. Konum, koordinat dönüşümleri, iz ve nokta kaydı oda dışında da kullanılabilir.
-- DRILL odasında yalnızca kaydı oluşturan UID silebilir. Odayı kurmak veya profilde Lider seçmek başkasının kaydını silme yetkisi vermez. Sektörün bağlı kayıtları onaydan sonra yeniden okunur. Başka birine ait veya yazarı bilinmeyen bağlı çalışma alanı varsa işlem iptal edilir. Yerel silme ve eşitleme kuyruğu tek Room işlemindedir. Firestore işlemleri ayrı ayrı yeniden denenir. 72 saatlik oda süresi dolmadan eşitleyin.
-- REAL ve türü doğrulanamayan odalarda kalıcı silme kapalıdır. Üyelik ve profil pasif olarak işaretlenir. Paylaşım durduğunda canlı konum belgesi pasif hale gelir ve güncel koordinat gövdesi boşaltılır. Yeni REAL kayıtları için entries.expires null olur. Önceki sürümün TTL alanlarını ve yönetici temizleme işlerini ayrıca denetleyin. Kurallar belgenin silinmesini engeller. Düzenleme geçmişini saklamak için ayrıca arşivleme gerekir.
-- Room 3 → 4 geçişi yalnızca boş bırakılabilen sütunlar ekler. İlk açılışta üyeliğin doğrulanması için ağa bağlanın. Mevcut kayıtların sahibi tahmin edilmez. Yazarı belirsiz, oda dışındaki ve eski kayıtlar silmeye kapalıdır. Önceki sürümün doğrulanmamış silme talepleri buluta gönderilmez. Eski sürümde çevrimdışı oluşturulup henüz doğrulanmayan yeni odalar için şifreyle tekrar oda oluşturun.
+- Odalar komuta uygulamasında açılır. Android yalnızca mevcut odaya katılır. [Saha bağlantısı ve yetki sınırları](desktop/docs/FIELD-SYNC.md).
+- Üyelik önce merkez bilgisayarında, bağlantı kurulamazsa Firebase ile doğrulanır. Aynı kullanıcı, oda süresi boyunca çevrimdışı çalışabilir. Süre dolduğunda, oda değiştiğinde, üyelik beklerken veya oturum kimliği eşleşmediğinde sektör çizimi, çalışma alanı ekleme ve düzenleme kapalıdır. Sektör içeren GPX/KML dosyası aynı denetimden geçer. Konum, koordinat dönüşümleri, iz ve nokta kaydı oda dışında da kullanılabilir.
+- Her iki modda da Android istemcisi kayıt ekler ve kendi kayıtlarını günceller. Kalıcı silme işlemleri yalnızca yetkilendirilmiş komuta bilgisayarından başlatılır. Eski mobil silme istekleri gönderilmez. [Yetkilendirme, yedekleme ve silme kılavuzu](desktop/docs/MASTER.md).
+- Çıkışta üyelik ve profil pasif olarak işaretlenir. Konum paylaşımı kapatıldığında canlı konum devre dışı bırakılır. Silme yetkisi için profil rolü ve oda sahipliği kullanılmaz.
+- Room 4 → 5 geçişinde bekleyen işlemler korunur ve tombstones tablosu eklenir. Eski oluşturma istekleri gönderilmez.
 
 ## GitHub güncellemesi
 
@@ -33,7 +33,7 @@ Oda anahtarı, büyük harfe dönüştürülmüş davet kodunun UTF-8 baytların
 | --- | --- |
 | `rooms/{sha256}` | `owner` oluşturucu UID, `mode` DRILL veya REAL, `expires` Firestore Timestamp. Süre istemcide oluşturma anından itibaren 72 saat. Oda üst belgesi değiştirilemez. |
 | `rooms/{sha256}/members/{uid}` | `uid` üyenin Firebase Auth kimliği. Kullanıcı kendi üyeliğini etkinleştirebilir veya pasif hale getirebilir (active). |
-| `rooms/{sha256}/entries/{uid}_{key}` | `owner`, `kind`, `body`, `time` (Unix ms), `updated` (sunucu zamanı), `active`, `expires` (DRILL için oda bitiş zamanı, diğerlerinde null). En fazla 20.000 karakter. |
+| `rooms/{sha256}/entries/{uid}_{key}` | `owner`, `kind`, `body`, `time` (Unix ms), `updated`, `active`, `expires` (DRILL oda bitişi, diğerlerinde null). Sektör ve çalışma alanları için `entityKey` zorunludur. |
 
 `key` değerleri `profile`, `live`, `chat_UUID`, `pin_sayı`, `sector_UUID` ve `site_UUID` biçimindedir. `body`, Coordination.kt içindeki Packet nesnesidir. Profilde ad, rol, durum ve pil yüzdesi bulunur. Canlı iletide `location.point` içindeki `lat`, `lon`, `h` (WGS84 metre), `time` ile `bearing` (hareket yönü), `accuracy` ve `battery` bulunur. Bilinmeyen ölçümler boş bırakılır. Sohbet konumu yalnızca kullanıcı ilgili kutuyu işaretlediğinde eklenir. Paylaşılan çalışma alanı kodu, nokta ve değerlendirme bilgileri gönderilir. Sektör poligonu ayrıca paylaşılabilir.
 
@@ -43,9 +43,9 @@ Firebase Console içinde doğru projeyi ve veritabanını seçin. Firestore → 
 
 ## Çevrimdışı davranış ve kapasite
 
-- Room Entry tablosu yerel görünümü, Pending tablosu gönderim sırasını saklar. Kimlik ve sürüm eşleşmeden kuyruk satırı kaldırılmaz. Durum ve işaret için son değişiklik korunur, ayrı sohbet iletilerinin her birine yeni kimlik verilir. Doğrulanmış ağ geri geldiğinde NetworkCallback ve ağ kısıtlı WorkManager işi kuyruğu işler.
-- Canlı konum akışı yalnızca kullanıcı tarafından başlatılan ön plan hizmetinde açılır. Her 15 saniyede veya son başarılı gönderimden 10 metreden fazla uzaklaşıldığında yeni ölçüm gönderilebilir. Bağlantı kesilince geçmiş koordinatlar kuyruğa alınmaz. Paylaşım durdurulduğunda canlı konumu pasifleştirme isteği sıraya alınır. Cihaz kapanır veya uygulama zorla durdurulursa son nokta yeniden açılışa, geri çekmeye veya süre sonuna kadar sunucuda kalabilir. Başka cihazların çevrimdışı kopyaları anında silinemez.
-- Ayrılma doğrulanmış odanın saklanan kayıtlarını korur. Sıradaki işlemler üyelik pasifleştirilmeden önce gönderilir. Süre dolunca kurallar bulut erişimini engeller.
+- Room Entry tablosu yerel görünümü, outbox_events tablosu gönderim sırasını saklar. Kimlik ve sürüm eşleşmeden kuyruk satırı kaldırılmaz. Durum ve işaret için son değişiklik korunur, ayrı sohbet iletilerinin her birine yeni kimlik verilir. Doğrulanmış ağ geri geldiğinde NetworkCallback ve WorkManager işi kuyruğu işler.
+- Canlı konum akışı yalnızca kullanıcı tarafından başlatılan ön plan hizmetinde açılır. Her 15 saniyede veya son başarılı gönderimden 10 metreden fazla uzaklaşıldığında yeni ölçüm gönderilebilir. Yalnızca son güncel konum eşitleme sırasına alınır. Paylaşım durdurulduğunda canlı konumu pasifleştirme isteği sıraya alınır. Cihaz kapanır veya uygulama zorla durdurulursa son nokta yeniden açılışa, geri çekmeye veya süre sonuna kadar sunucuda kalabilir. Başka cihazların çevrimdışı kopyaları anında silinemez.
+- Ayrılma doğrulanmış odanın saklanan kayıtlarını korur. Gönderilmemiş saha kayıtları aynı doğrulanmış odaya tekrar katılana kadar yerelde saklanır. Süre dolunca kurallar bulut erişimini engeller.
 - [TTL yapılandırmasını](https://firebase.google.com/docs/firestore/ttl) eski verileri ve saklama gereksinimlerini incelemeden etkinleştirmeyin. Üst oda belgesini koruyun ve davet kodlarını tekrar kullanmayın.
 - [Firestore kotalarını](https://firebase.google.com/docs/firestore/quotas) takip edin. Sabit konumda kesintisiz 15 saniye aralıkla tek kişi günde yaklaşık 5.760 yazma üretir. Dört kişinin bu hızda bir günlük kullanımı 23.040 yazmadır. Bu sayı günlük 20.000 ücretsiz yazmayı aşar. Hareket, dinleyici sayısı ve kuralların okuma maliyeti kullanımı artırabilir. Ücretsiz kotada kalma garantisi yoktur.
 

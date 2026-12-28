@@ -19,9 +19,7 @@ class LocationSharingService : Service() {
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (
-            intent?.action == "stop" || !precise() || !sync.configured || sync.room.value.isBlank()
-        ) {
+        if (intent?.action == "stop" || !precise() || sync.room.value.isBlank()) {
             sync.sharing.value = false
             stopSelf()
             return START_NOT_STICKY
@@ -76,10 +74,6 @@ class LocationSharingService : Service() {
                 while (isActive && sync.sharing.value && sync.room.value == session && precise()) {
                     val fix = app.gps.fix.value
                     when {
-                        !sync.online.value -> {
-                            prev = null
-                            sync.liveStatus.value = "Çevrimdışı • Gönderim bekliyor"
-                        }
                         fix == null || !fix.fresh() ->
                             sync.liveStatus.value = "Güncel konum bekleniyor"
                         due(prev, fix.p, SystemClock.elapsedRealtime() - sent) -> {
@@ -92,7 +86,7 @@ class LocationSharingService : Service() {
                                 sent = SystemClock.elapsedRealtime()
                                 prev = fix.p
                                 sync.liveStatus.value =
-                                    "Son iletim • " + stamp(System.currentTimeMillis())
+                                    "Son yerel kayıt • " + stamp(System.currentTimeMillis())
                             } else {
                                 sync.liveStatus.value = "Bağlantı bekleniyor"
                                 delay(4000)
