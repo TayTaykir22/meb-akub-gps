@@ -308,8 +308,9 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun save(pin: Pin) = work {
-        sync.insert(Dataset(pins = listOf(pin)))
+    fun save(pin: Pin, selectedSector:String? = null) = work {
+        require(pin.kind !in pointPaths || selectedSector!=null) { POINT_SECTOR_REQUIRED }
+        sync.insert(Dataset(pins = listOf(pin)),selectedSector=selectedSector)
         focus = pin.point
         pending = null
         tab = 1
@@ -360,6 +361,45 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
                 else app.stopService(intent)
             }
             .onFailure { message("İz kaydı için konum iznini kontrol edin") }
+    }
+
+    var exportPreview by mutableStateOf<RoomExport?>(null)
+    private var approved: RoomExport? = null
+
+    fun prepareExport(history: Boolean) {
+        val room = sync.room.value
+        if (busy || room.isBlank()) return
+        work {
+            busy = true
+            try {
+                val prepared = app.mission.snapshot(room,history)
+                if (room == sync.room.value) exportPreview = prepared
+            } finally { busy = false }
+        }
+    }
+
+    fun approveExport() {
+        approved = exportPreview
+        exportPreview = null
+    }
+
+    fun finishExport(uri: Uri?, format: String) {
+        val report = approved
+        approved = null
+        if (uri == null) return
+        if (report == null || report.room != sync.room.value) {
+            message("Oda değişti • Dışa aktarma iptal edildi")
+            return
+        }
+        work {
+            withContext(Dispatchers.IO) {
+                check(report.room == sync.room.value && app.ops.operation(report.room)?.joined == true)
+                requireNotNull(app.contentResolver.openOutputStream(uri, "wt")).buffered().use {
+                    Gis.write(report.data,format == "kml",it,app.geoid,report.audit)
+                }
+            }
+            message("Dışa aktarma tamamlandı")
+        }
     }
 
     fun file(uri: Uri, operation: String) {
@@ -425,13 +465,7 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
                                 }
                                 "${d.pins.size} nokta, ${d.sites.size} çalışma alanı, ${d.shapes.size} iz veya sektör eklendi"
                             }
-                            else -> {
-                                val snapshot = app.mission.snapshot()
-                                requireNotNull(cr.openOutputStream(uri, "wt")).buffered().use {
-                                    Gis.write(snapshot, operation == "kml", it, app.geoid)
-                                }
-                                "Dışa aktarma tamamlandı"
-                            }
+                            else -> error("Geçersiz dosya işlemi")
                         }
                     }
                 message(result)
@@ -486,3 +520,25 @@ fun inspectPack(file: File): Pack =
             )
         }
     }
+
+// Sample the visible tiles without decoding raster data or opening a writable database.
+internal fun Pack.covers(z:Int, samples:List<Pos>):Boolean {
+    if (z !in 0..22 || samples.isEmpty()) return false
+    val n=1 shl z
+    val mb=file.extension=="mbtiles"
+    val sql=if(mb) "SELECT 1 FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=? AND length(tile_data)>0 LIMIT 1"
+        else "SELECT 1 FROM tiles WHERE key=? AND length(tile)>0 LIMIT 1"
+    val keys=samples.map { p ->
+        val x=kotlin.math.floor((p.lon+180)/360*n).toInt().coerceIn(0,n-1)
+        val phi=Math.toRadians(p.lat.coerceIn(-85.05112878,85.05112878))
+        val y=kotlin.math.floor((1-kotlin.math.asinh(kotlin.math.tan(phi))/Math.PI)*n/2).toInt().coerceIn(0,n-1)
+        x to y
+    }.distinct()
+    return SQLiteDatabase.openDatabase(file.path,null,SQLiteDatabase.OPEN_READONLY).use { db ->
+        keys.all { (x,y) ->
+            val args=if(mb) arrayOf(z.toString(),x.toString(),(n-1-y).toString())
+                else arrayOf((((z.toLong() shl z)+x shl z)+y).toString())
+            db.rawQuery(sql,args).use { it.moveToFirst() }
+        }
+    }
+}

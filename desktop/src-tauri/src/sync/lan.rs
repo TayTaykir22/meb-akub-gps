@@ -100,28 +100,18 @@ fn exchange(c: &mut Connection, h: &str, q: &V) -> Result<V> {
                         json!({"point":pos,"battery":d["battery"].as_i64().unwrap_or(-1)});
                     (format!("{owner}_live"), "live")
                 }
-                "MSG" | "SOS" | "SEC" => {
-                    packet["message"] = if e.kind == "SEC" {
-                        json!(format!(
-                            "{} • ASR-{} • {} • {}",
-                            d["code"].as_str().unwrap_or(""),
-                            d["asr"],
-                            d["triage"].as_str().unwrap_or(""),
-                            match d["status"].as_str() {
-                                Some("CLEARED") => "Tamamlandı",
-                                Some("ACTIVE") => "Devam Ediyor",
-                                _ => "Beklemede",
-                            }
-                        ))
-                    } else if e.kind == "SOS" {
-                        json!(format!("SOS • {}", d["text"].as_str().unwrap_or("")))
-                    } else {
-                        d["text"].clone()
-                    };
-                    if d["lat"].is_number() {
-                        packet["attached"] = pos;
-                    }
-                    (format!("{owner}_chat_{}", e.id), "chat")
+                "SEC" => {
+                    packet["profile"]["status"]=json!("Hazır");
+                    packet["sec"]=json!({"point":pos,"code":d["code"],"state":d["status"],"asr":d["asr"],"triage":d["triage"]});
+                    (format!("{owner}_sec_{}",d["code"].as_str().unwrap_or_default()),"sec")
+                }
+                "SOS" | "MSG" => {
+                    packet["message"]=d["text"].clone();
+                    if e.kind=="SOS" {
+                        packet["sosId"]=d["sosId"].clone();
+                        packet["attached"]=pos;
+                        (format!("{owner}_sos_{}",e.id),"sos")
+                    } else { (format!("{owner}_chat_{}", e.id), "chat") }
                 }
                 _ => continue,
             };

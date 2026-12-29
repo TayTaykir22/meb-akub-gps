@@ -109,6 +109,7 @@ function Deletion({
         </span>
       </div>
       <p>
+        {real && <strong className="red" role="alert">Gerçek saha kaydı • {target.label} · Oda {target.hash.slice(0,12)}. Silme tüm bağlı ekiplerin ekranlarına yansır. Hedefi ve operasyon kaydını doğrulayın. </strong>}
         Önce yerel veritabanı yedeklenecek.{" "}
         {whole
           ? "Bu odanın tüm kayıtları ve bekleyen iletileri"

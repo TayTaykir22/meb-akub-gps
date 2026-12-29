@@ -11,6 +11,17 @@ class CoordinationTest {
     private val profile = Profile("MEB-1", "Lider", "Hazır", 70)
 
     @Test
+    fun lifetimeAndArchive() {
+        val legacy = Operation("r","AKUB-1234",false,100,true,OperationMode.REAL,"pc","member")
+        assertTrue(legacy.active("r","member", 100 + 96L * 3600000))
+        assertFalse(legacy.copy(expires = 0).active("r","member", 101))
+        val drill = legacy.copy(mode = OperationMode.DRILL)
+        assertFalse(drill.active("r","member",100))
+        assertTrue(drill.copy(expires = 200).active("r","member",101))
+        assertFalse(drill.copy(expires = 0).writable(1))
+    }
+
+    @Test
     fun authorAndActiveRoomPolicy() {
         val op =
             Operation("r", "AKUB-1234", false, 100, true, OperationMode.DRILL, "owner", "author")

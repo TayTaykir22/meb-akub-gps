@@ -132,3 +132,85 @@ fn recovery_after_restart() {
     drop(c);
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn scoped_snapshot_and_history() {
+    use akub_command::export::report::prepare;
+    let (mut c,h)=setup();
+    let other=enter(&mut c,"AKUB-9999","DRILL",true,"2494").unwrap();
+    local(&mut c,&other,"PIN",json!({"kind":"INCIDENT","name":"OTHER_ROOM","lat":40,"lon":27})).unwrap();
+    put(&c,"room",&h).unwrap();
+    assert!(prepare(&c,&other,"csv",true).is_err());
+    local(&mut c,&h,"POLY",json!({"name":"A","stage":"ACTIVE","points":[{"lat":0,"lon":0},{"lat":1,"lon":0},{"lat":0,"lon":1}]})).unwrap();
+    let full = json!({"code":"A-1","team":"FULL","asr":2,"triage":"A","status":"ACTIVE","lat":0.4,"lon":0.1,
+        "living":3,"deceased":0,"trapped":null,"hazardsMask":9});
+    local(&mut c,&h,"SEC",full).unwrap();
+    let patch=Event::new("12345678","rf-1","SEC",now()+100,"MESH",
+        json!({"code":"A-1","status":"CLEARED","asr":3,"triage":"B","lat":0.4,"lon":0.1}));
+    ingest(&mut c,&h,&patch).unwrap();
+    local(&mut c,&h,"MSG",json!({"text":"AUDIT_ONLY"})).unwrap();
+    for f in ["gpx","kml","csv","html"] {
+        let current=prepare(&c,&h,f,false).unwrap();
+        let history=prepare(&c,&h,f,true).unwrap();
+        assert!(current.summary.contains("1 çalışma alanı"));
+        assert!(history.summary.contains("2 çalışma alanı"));
+        assert!(!current.body.contains("OTHER_ROOM") && !history.body.contains("OTHER_ROOM"));
+        assert!(history.body.contains("AUDIT_ONLY") && !current.body.contains("AUDIT_ONLY"));
+        assert!(current.body.contains("CLEARED"));
+        if f=="gpx" { assert!(current.body.contains("L 3 • D 0 • Beklenen ? • Risk maskesi 9")); }
+        else { assert!(current.body.contains("FULL")); }
+    }
+}
+
+#[test]
+fn sos_lifecycle_and_delivery_are_independent() {
+    let (mut c,h)=setup();
+    for _ in 0..2 {
+        local(&mut c,&h,"SOS",json!({"text":"Acil","name":"Ada","role":"Arama","lat":40,"lon":35})).unwrap();
+    }
+    assert!(audit(&mut c,&h,1,"ACK","").is_err());
+    let (job,_,e)=next(&c,&room(&c).unwrap(),true).unwrap().unwrap();
+    mark(&c,job,true).unwrap();
+    assert!(next(&c,&room(&c).unwrap(),false).unwrap().is_some());
+    let (_,_,second)=next(&c,&room(&c).unwrap(),true).unwrap().unwrap();
+    assert_ne!(second.data["sosId"],e.data["sosId"]);
+    assert!(audit(&mut c,&h,1,"CLOSED","").is_err());
+    for phase in ["ACKED_BY_CMD","IN_PROGRESS","CLOSED"] {
+        audit(&mut c,&h,1,phase,"").unwrap();
+        assert!(audit(&mut c,&h,1,phase,"").is_err());
+    }
+    let path:String=c.query_row("SELECT group_concat(action,',') FROM (SELECT action FROM audit WHERE event=1 ORDER BY seq)",[],|q|q.get(0)).unwrap();
+    assert_eq!(path,"CREATED,QUEUED,RADIO_SENT,ACKED_BY_CMD,IN_PROGRESS,CLOSED");
+}
+
+#[test]
+fn duplicate_sos_records_both_receipts_once() {
+    let (mut c,h)=setup();
+    let mut e=Event::new("89abcdef","rf-123","SOS",now(),"MESH",
+        json!({"sosId":"abcdef0123456789","lat":41,"lon":26,"text":"Acil"}));
+    assert!(ingest(&mut c,&h,&e).unwrap());
+    e.source="CLOUD".into();
+    e.packet="fs-123".into();
+    e.ts+=50;
+    assert!(!ingest(&mut c,&h,&e).unwrap());
+    assert!(!ingest(&mut c,&h,&e).unwrap());
+    let counts:(i64,i64)=c.query_row("SELECT count(DISTINCT event),count(*) FROM audit WHERE action IN ('RADIO_SENT','FIREBASE_SENT')",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(counts,(1,2));
+}
+
+#[test]
+fn tactical_points_require_a_current_containing_sector() {
+    let (mut c,h)=setup();
+    let mut pin=json!({"sector":"A","kind":"BASE","name":"QA","lat":40.1,"lon":29.1});
+    assert!(local(&mut c,&h,"PIN",pin.clone()).is_err());
+    local(&mut c,&h,"POLY",json!({"name":"A","stage":"ACTIVE","points":[{"lat":40,"lon":29},{"lat":41,"lon":29},{"lat":40,"lon":30}]})).unwrap();
+    assert!(local(&mut c,&h,"PIN",pin.clone()).is_err());
+    pin["sectorId"]=json!(c.query_row("SELECT json_extract(data,'$.uid') FROM events WHERE kind='POLY'",[],|r|r.get::<_,String>(0)).unwrap());
+    for category in ["BASE","CLUE","HAZARD","OTHER"] {
+        pin["kind"]=json!(category);
+        local(&mut c,&h,"PIN",pin.clone()).unwrap();
+        let mut outside=pin.clone();
+        outside["lat"]=json!(42);
+        assert!(local(&mut c,&h,"PIN",outside).is_err());
+    }
+}

@@ -6,6 +6,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FieldTest {
+    @Test fun sharedGridAndSectorGuard() {
+        assertEquals(Grid("35N (T) 463020 E 4614025 N","35T MG 63019 14024"),grid(Pos(41.677129,26.555715)))
+        assertEquals("56S (H) 313153 E 6346936 N",grid(Pos(-33.0,151.0))!!.utm)
+        val polygon=Shape(Path("A",Stage.ACTIVE,roomId="h"),listOf(Pos(40.0,29.0),Pos(41.0,29.0),Pos(40.0,30.0)))
+        val rows=listOf(polygon)
+        assertEquals(rows,pointSectors(rows,"h",Pos(40.1,29.1)))
+        assertTrue(pointSectors(rows,"other",Pos(40.1,29.1)).isEmpty())
+        assertTrue(pointSectors(rows,"h",Pos(42.0,29.1)).isEmpty())
+        assertTrue(pointSectors(emptyList(),"h",Pos(40.1,29.1)).isEmpty())
+        assertEquals(setOf(Kind.BASE,Kind.CLUE,Kind.HAZARD,Kind.OTHER),pointPaths.keys)
+    }
     private val p = Pos(41.677129, 26.555715, 42.0, 1700000000000)
     private val geoid by lazy { Geoid(File("src/main/assets/egm96.gtx").inputStream()) }
 

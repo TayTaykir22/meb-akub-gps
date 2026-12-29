@@ -68,7 +68,7 @@ fn http(code: u16) -> (u16, V) {
 fn absent_drains_and_exports() -> Result<()> {
     let c = queue()?;
     let j = next_job(&c)?.unwrap();
-    simulate(vec![http(200), http(404), http(404), http(404)], |m| {
+    simulate(vec![http(200), http(404), http(404), http(404), http(404)], |m| {
         finish(&c, &j, m.run(&j))
     })?;
     assert_eq!(crate::sync::master::summary(&c)?["pending"], 0);
@@ -107,7 +107,8 @@ fn transient_backoff_then_success() -> Result<()> {
         );
         crate::sync::audit::retry(&c, &j.room)?;
     }
-    simulate(vec![http(200); 4], |m| finish(&c, &j, m.run(&j)))?;
+    simulate(vec![http(200); 5], |m| finish(&c, &j, m.run(&j)))?;
+    assert_eq!(crate::sync::master::summary(&c)?["pending"],0);
     assert!(next_job(&c)?.is_none());
     Ok(())
 }
@@ -131,11 +132,11 @@ fn leftover_child_requeues_and_partial_failure_continues() -> Result<()> {
     assert_eq!(report["pending_count"], 1);
     assert!(next_job(&c)?.is_some());
     simulate(
-        vec![http(200), docs, http(503), http(200), http(200)],
+        vec![http(200), docs, http(503), http(200), http(200), http(200)],
         |m| finish(&c, &j, m.run(&j)),
     )?;
     assert_eq!(crate::sync::master::summary(&c)?["failed"], 1);
-    let report = simulate(vec![marker, http(200), http(200), http(404)], |m| {
+    let report = simulate(vec![marker, http(200), http(200), http(200), http(404)], |m| {
         m.verify(&c, &j.room)
     })?;
     assert_eq!(report["missing_in_cloud_ok"], 1);
@@ -162,4 +163,28 @@ fn verify_code_replay_under_another_document_id() -> Result<()> {
     assert_eq!(report["marker_requeued"], 1);
     assert_eq!(report["pending_count"], 1);
     Ok(())
+}
+
+#[test]
+fn sector_lock_checks_children_before_finalizing() -> Result<()> {
+    let room="f".repeat(64);
+    let job=Job{key:1,room:room.clone(),kind:"sector".into(),id:"A".into(),time:100,
+        targets:json!({"docs":["alpha_sector_1"],"users":[]})};
+    let locked=(200,json!({"fields":{"phase":sv("locked"),"uid":sv("cmd")},"updateTime":"2026-01-01T00:00:00Z"}));
+    let page=|key:&str,kind:&str,code:&str| (200,json!({"documents":[{
+        "name":format!("{ROOT}/rooms/{room}/entries/{key}"),
+        "fields":{"kind":sv(kind),"entityKey":sv(code)}
+    }]}));
+    simulate(vec![http(404),http(200),page("user_site_1","site","A-1")],|m|{
+        assert!(m.run(&job).unwrap_err().to_string().contains("bağlı"));
+        Ok(())
+    })?;
+    simulate(vec![locked.clone(),page("other_sector_2","sector","A")],|m|{
+        assert!(m.run(&job).unwrap_err().to_string().contains("çakışması"));
+        Ok(())
+    })?;
+    simulate(vec![locked.clone(),page("alpha_sector_1","sector","A"),locked,http(200),http(200),http(200)],|m|{
+        assert!(m.run(&job)?);
+        Ok(())
+    })
 }

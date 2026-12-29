@@ -220,6 +220,7 @@ fun Console(vm: FieldModel) {
             !vm.busy,
     )
     val path by vm.sync.route.collectAsStateWithLifecycle()
+    val confirmed by vm.sync.confirmed.collectAsStateWithLifecycle()
     val queueSize by vm.sync.queued.collectAsStateWithLifecycle()
     val rawEntries by vm.sync.entries.collectAsStateWithLifecycle()
     val entries = remember(rawEntries, room) { rawEntries.filter { it.row.room == room } }
@@ -242,7 +243,13 @@ fun Console(vm: FieldModel) {
         }
     val allSites =
         remember(sites, shared) {
-            sites + shared.filter { it.row.kind == "site" }.mapNotNull { it.packet.site }
+            val patches = shared.mapNotNull { it.packet.sec }.associateBy { it.code }
+            (sites + shared.filter { it.row.kind == "site" }.mapNotNull { it.packet.site }).map { site ->
+                val patch = patches[site.code]
+                if (patch == null || patch.point.time <= site.modified) site
+                else site.copy(asr=patch.asr, triage=patch.triage, state=patch.state,
+                    point=patch.point, modified=patch.point.time)
+            }
         }
     LaunchedEffect(vm.targetSite, allSites) {
         val selected = vm.targetSite
@@ -266,7 +273,7 @@ fun Console(vm: FieldModel) {
                 vm.targetOwner != null -> crew.find { it.owner == vm.targetOwner }?.marker(now)
                 vm.targetSite != null -> allSites.find { it.id == vm.targetSite }?.pin()
                 vm.targetSharedKey != null ->
-                    shared.find { it.row.key == vm.targetSharedKey }?.packet?.pin
+                    shared.find { it.row.key == vm.targetSharedKey }?.packet?.let { it.sec?.pin() ?: it.pin }
                 lock.id > 0 -> data.pins.find { it.id == lock.id && it.roomId == lock.roomId }
                 lock.id < 0 -> members.find { it.name == lock.name }
                 else -> lock
@@ -326,6 +333,8 @@ fun Console(vm: FieldModel) {
                                         else "",
                                     if (path == Pathway.OFF) Amber else Mint,
                                 )
+                            if (room.isNotBlank()) Label("Son Firebase onayı • " +
+                                (confirmed?.takeIf { it.first==room }?.second?.let { stamp(it) } ?: "—"))
                             Label(
                                 when {
                                     f == null -> "Konum bekleniyor"
@@ -413,7 +422,7 @@ fun Console(vm: FieldModel) {
             when {
                 d.owner != null -> crew.find { it.owner == d.owner }?.marker(now)
                 d.site != null -> allSites.find { it.id == d.site }?.pin()
-                d.sharedKey != null -> shared.find { it.row.key == d.sharedKey }?.packet?.pin
+                d.sharedKey != null -> shared.find { it.row.key == d.sharedKey }?.packet?.let { it.sec?.pin() ?: it.pin }
                 d.pin.id > 0 -> data.pins.find { it.id == d.pin.id && it.roomId == d.pin.roomId }
                 d.pin.id < 0 -> members.find { it.name == d.pin.name }
                 else -> d.pin
@@ -579,7 +588,7 @@ fun ModeBadge(repo: TeamSyncRepository, room: String) {
             null -> "MOD DOĞRULANMADI • SİLME KAPALI" to Dim
         }
     Text(
-        text + if (op?.joined == false && op.mode != null) " • Onay bekliyor" else "",
+        text + if (op?.writable() == false) " • ARŞİV (SALT OKUNUR)" else if (op?.joined == false && op.mode != null) " • Onay bekliyor" else "",
         modifier =
             Modifier.fillMaxWidth().background(color).padding(horizontal = 12.dp, vertical = 3.dp),
         color = Color.Black,

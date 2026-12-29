@@ -103,7 +103,7 @@ pub fn receive(r: &Room, f: FromRadio, own: u32) -> Result<Option<Event>> {
         }
         if let Some(p) = n.position {
             let t = position(&mut d, p)?;
-            d["positionTime"] = json!(time(t, ts));
+            d["positionTime"] = json!(time(t, 0));
         }
         return Ok(Some(Event::new(
             &format!("!{:08x}", n.num),
@@ -140,10 +140,8 @@ pub fn receive(r: &Room, f: FromRadio, own: u32) -> Result<Option<Event>> {
     let mut d = json!({});
     let kind = match data.portnum {
         3 => {
-            ts = time(
-                position(&mut d, Position::decode(data.payload.as_slice())?)?,
-                ts,
-            );
+            let fix = position(&mut d, Position::decode(data.payload.as_slice())?)?;
+            d["positionTime"] = json!(time(fix, 0));
             "RADIO".into()
         }
         4 => {
@@ -162,7 +160,11 @@ pub fn receive(r: &Room, f: FromRadio, own: u32) -> Result<Option<Event>> {
             "RADIO".into()
         }
         1 | 256 if data.payload.starts_with(b"A1|") => {
-            let w = decode(&data.payload)?;
+            let mut w = decode(&data.payload)?;
+            ensure!(w.kind!="SACK","Komuta yanıtı beklenmiyor");
+            if w.kind=="SOS" && w.data["sosId"].is_null() {
+                w.data["sosId"]=json!(&hash(std::str::from_utf8(&data.payload)?)[..16]);
+            }
             ensure!(r.hash.starts_with(&w.room), "Farklı oda");
             if w.kind == "LOC" {
                 ensure!(w.data["mode"] == &r.mode[..1], "Oda türü eşleşmiyor");
@@ -189,6 +191,11 @@ fn radio_id(h: &str, id: i64) -> u32 {
     u32::from_str_radix(&hash(&format!("{h}:{id}"))[..8], 16)
         .unwrap()
         .max(256)
+}
+fn allowed(c:&Connection,r:&Room,e:&Event)->rusqlite::Result<bool>{
+    let node=e.data["node"].as_str().unwrap_or(&e.sender);
+    c.query_row("SELECT EXISTS(SELECT 1 FROM links WHERE room=? AND node=? AND (sender=? OR node=?))",
+        rusqlite::params![r.hash,node,e.sender,e.sender],|row|row.get(0))
 }
 fn session(c: &mut Connection, r: &Room) -> Result<()> {
     let mut port = serialport::new(&r.port, 115200)
@@ -242,7 +249,7 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
             if active.hash != r.hash || active.port != r.port || active.channel != r.channel {
                 return Ok(());
             }
-            if active.expires <= now() {
+            if !active.writable() {
                 bail!("Oda süresi doldu")
             }
             if let Some((_, id)) = pending.take() {
@@ -257,7 +264,7 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
                         id: pid,
                         hop_limit: 3,
                         decoded: Some(Data {
-                            portnum: if e.kind == "SEC" { 256 } else { 1 },
+                            portnum: if matches!(e.kind.as_str(),"SEC"|"SACK") { 256 } else { 1 },
                             payload: e.wire(r)?,
                             want_response: false,
                         }),
@@ -300,7 +307,7 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
                         }
                     }
                     if let Ok(Some(e)) = receive(r, f, own) {
-                        ingest(c, &r.hash, &e)?;
+                        if allowed(c,r,&e)? { ingest(c, &r.hash, &e)?; }
                     }
                 }
             }
@@ -327,7 +334,7 @@ pub fn start(h: Hub) {
     thread::spawn(move || loop {
         if let Ok(mut c) = h.connect() {
             if let Ok(r) = room(&c) {
-                if r.expires > now() && !r.port.is_empty() && session(&mut c, &r).is_err() {
+                if r.writable() && !r.port.is_empty() && session(&mut c, &r).is_err() {
                     let _ = SyncCoordinator::health(
                         &c,
                         &r.hash,
@@ -343,6 +350,28 @@ pub fn start(h: Hub) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn room_bound_radio_ids() -> Result<()> {
+        let mut c=Connection::open_in_memory()?;
+        c.execute_batch(include_str!("../../migrations/001.sql"))?;
+        c.execute_batch(include_str!("../../migrations/002_saved_rooms.sql"))?;
+        c.execute_batch(include_str!("../../migrations/003_master.sql"))?;
+        put(&c,"identity","operator")?;
+        enter(&mut c,"AKUB-2204","DRILL",true,"2494")?;
+        let mut r=room(&c)?;
+        let mut e=Event::new("!12345678","p","RADIO",now(),"MESH",json!({}));
+        assert!(!allowed(&c,&r,&e)?);
+        c.execute("INSERT INTO links VALUES(?,'!12345678','abcdef01')",[&r.hash])?;
+        assert!(allowed(&c,&r,&e)?);
+        e.data["node"]=json!(e.sender);
+        e.sender="99999999".into();
+        assert!(!allowed(&c,&r,&e)?);
+        e.sender="abcdef01".into();
+        assert!(allowed(&c,&r,&e)?);
+        r.hash=hash("AKUB-0000");
+        assert!(!allowed(&c,&r,&e)?);
+        Ok(())
+    }
     #[test]
     fn fragmented() {
         let f = FromRadio {

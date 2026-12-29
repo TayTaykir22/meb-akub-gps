@@ -1,4 +1,6 @@
-import { pointId, pointLabel } from "./model";
+import { PointIcon } from "./PointIcon";
+import { symbols } from "./mapPolicy";
+import { pointId, pointLabel, staleFix, partialSite } from "./model";
 import { DeleteButton, MemberEditor } from "./Master";
 import { useState, useEffect, useRef } from "react";
 import {
@@ -59,6 +61,13 @@ export function Team({
   now,
   message,
 }: { people: Person[]; now: number; message: (name: string) => void } & Props) {
+  const closed=new Set(s.audit.filter(a=>a.action==="CLOSED").map(a=>a.event));
+  const urgent=new Set(s.events.filter(e=>e.kind==="SOS" && !closed.has(e.id)).map(e=>s.links[e.sender]||e.sender));
+  function badges(p:Person) {
+    const low=[p.hw.battery,p.app.battery].some(v=>Number.isFinite(v) && v>=0 && v<=20);
+    const emergency=urgent.has(p.id), old=staleFix(p,now);
+    return {low,emergency,old,rank:Number(emergency)*4+Number(low)*2+Number(old)};
+  }
   const [expanded, expand] = useState<string>();
   const [filter, search] = useState("");
   return (
@@ -68,6 +77,19 @@ export function Team({
         Saha Ekibi <b>{people.length}</b>
         <MemberEditor run={run} />
       </h2>
+      <details className="pad">
+        <summary>LoRa cihaz izni • {s.radioId}</summary>
+        <form onSubmit={ev=>{
+          ev.preventDefault();
+          const data = new FormData(ev.currentTarget);
+          run("link",{node:data.get("node"),sender:data.get("sender")});
+        }}>
+          <input required name="node" pattern="![a-f0-9]{8}" placeholder="Cihaz !1234abcd" />
+          <input required name="sender" pattern="[a-f0-9]{8}" placeholder="Gönderen 1234abcd" />
+          <button>Odaya eşleştir</button>
+        </form>
+        {Object.entries(s.links).map(([node,id])=><button key={node} onClick={()=>run("link",{node,sender:""})}>{node} • {id} iznini kaldır</button>)}
+      </details>
       <div className="pad">
         <input
           placeholder="Çağrı adı veya kimlik ara"
@@ -91,26 +113,32 @@ export function Team({
               .toLocaleLowerCase("tr")
               .includes(filter.toLocaleLowerCase("tr")),
           )
+          .sort((a,b)=>badges(b).rank-badges(a).rank)
           .map((p) => {
+            const {emergency,low,old}=badges(p);
             const open = expanded === p.id;
-            const stale = now - p.last > 180000;
+            const stale = staleFix(p, now);
             return (
               <article key={p.id} className="responder">
                 <button
-                  className="person-toggle"
+                  className="person-toggle" aria-label={p.name} aria-description={[emergency?"SOS":"",low?"Düşük pil":"",old?"GPS eski veya yok":""].join(" ")}
                   aria-expanded={open}
                   aria-controls={"info-" + p.id}
                   onClick={() => expand(open ? undefined : p.id)}
                 >
                   <i className={stale ? "red" : "green"} />
-                  <strong>{p.name}</strong>
+                  <strong>{p.name}
+                    {emergency && <small className="red"> SOS</small>}
+                    {low && <small className="yellow"> Pil ≤%20</small>}
+                    {old && <small className="yellow"> GPS eski/yok</small>}
+                  </strong>
                   <ChevronDown />
                 </button>
                 <div id={"info-" + p.id} hidden={!open}>
                   {open && (
                     <div className="person-details">
                       <div className="line">
-                        <strong>{p.app.status || "Durum bilinmiyor"}</strong>
+                        <strong>{p.off ? "Konum paylaşımı kapalı" : p.app.status || "Durum bilinmiyor"}</strong>
                         <span
                           className={
                             p.type === "hybrid"
@@ -132,22 +160,21 @@ export function Team({
                         {p.type === "hybrid" ? " / " + p.node : ""}
                       </div>
                       <div className="line">
-                        <span className={stale ? "red" : "green"}>
-                          Son sinyal{stale ? " • Eski" : ""} •{" "}
+                        <span className={now - p.last > 180000 ? "red" : "green"}>
+                          Son sinyal{now - p.last > 180000 ? " • Eski" : ""} •{" "}
                           {age(p.last, now)}
                         </span>
                         {p.pos && (
                           <span
-                            className={now - p.posTime > 180000 ? "red" : ""}
+                            className={stale ? "red" : ""}
                           >
-                            GPS {age(p.posTime, now)}
+                            GPS {stale ? "• Eski • " : ""}{age(p.posTime, now)}
                           </span>
                         )}
                       </div>
                       {p.node && (
                         <div className="sensors">
-                          <Radio /> %{p.hw.battery ?? "–"} · {p.hw.temp ?? "–"}{" "}
-                          °C · {p.hw.snr ?? "–"} dB · {p.hw.rssi ?? "–"} dBm
+                          <Radio /> %{p.hw.battery ?? "–"} · {!Number.isFinite(p.hw.temp) ? "—" : p.hw.temp + " °C"} · {p.hw.snr ?? "–"} dB · {p.hw.rssi ?? "–"} dBm
                         </div>
                       )}
                       {p.app.battery >= 0 && (
@@ -270,6 +297,8 @@ export function Desk({
     [msg, write] = useState(""),
     [name, sector] = useState("A"),
     [stage, phase] = useState("PENDING");
+  const editing = useRef<Entry | null>(null);
+  const [reportMode, setReportMode] = useState("current");
   const [site, edit] = useState(blankSite);
   const ready =
     points.length > 0 &&
@@ -277,8 +306,10 @@ export function Desk({
     !!site.triage &&
     validCount(site.living) &&
     validCount(site.deceased) &&
-    (!site.trapped || validCount(site.trapped));
+    (validCount(site.trapped) || (!site.trapped && editing.current?.data.trapped == null));
   const [limit, more] = useState(100);
+  const [category,categorySet]=useState("BASE");
+  const [pinName,rename]=useState("");
   const [chosen, choose] = useState("");
   const [opened, open] = useState("");
   useEffect(() => {
@@ -290,6 +321,7 @@ export function Desk({
   }, [selection]);
   const names = sectorNames(items);
   const selected = names.includes(chosen) ? chosen : names[0] || "";
+  const polygon=items.find(e=>e.kind==="POLY" && e.data.name===selected && e.data.points?.length>=3);
   const [recipient, to] = useState("");
   const composer = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -313,6 +345,7 @@ export function Desk({
     const site = e.kind === "SEC";
     const id = String(site ? e.data.code : e.data.name);
     function update() {
+      editing.current = e;
       open("");
       select(site ? "site" : "poly");
       const d = e.data;
@@ -326,7 +359,7 @@ export function Desk({
           living: String(d.living ?? ""),
           deceased: String(d.deceased ?? ""),
           trapped: String(d.trapped ?? ""),
-          hazardsMask: d.hazardsMask ?? 0,
+          hazardsMask: d.hazardsMask,
         });
         setPoints([{ lat: d.lat, lon: d.lon }]);
       } else {
@@ -340,9 +373,9 @@ export function Desk({
     }
     return (
       <>
-        <button className="edit-record" onClick={update}>
-          Düzenle
-        </button>
+        {partialSite(e) ? <small>Kısmi LoRa kaydı • Tam değerlendirme bekleniyor</small> : (
+          <button className="edit-record" onClick={update}>Düzenle</button>
+        )}
         <DeleteButton
           record={{
             type: site ? "worksite" : "sector",
@@ -362,6 +395,10 @@ export function Desk({
   };
   const add = async (kind: string, data: object) => {
     try {
+      if (kind === "SEC" || kind === "POLY") {
+        const original = editing.current;
+        data = { ...data, expectedSeq: original?.id ?? 0, baseRevision: original?.data.revision ?? 0 };
+      }
       await run("create", { kind, data });
     } catch {
       return;
@@ -371,6 +408,7 @@ export function Desk({
       write("");
       to("");
     }
+    if (kind === "PIN") rename("");
     if (kind === "POLY") choose(name);
     if (kind === "SEC") choose(site.code.split("-")[0]);
   };
@@ -391,7 +429,7 @@ export function Desk({
           Math.round((points[0]?.lat ?? 0) * 1e6) +
           "|" +
           Math.round((points[0]?.lon ?? 0) * 1e6) +
-          "||FFFF",
+          "||0123456789abcdef|FFFF",
       ).length
     : 75;
   return (
@@ -446,6 +484,16 @@ export function Desk({
                 <div>
                   {e.kind === "SOS" && <b className="red">SOS </b>}
                   {String(e.data.text ?? "")}
+                  {e.kind==="SOS" && (()=>{
+                    const has=(action:string)=>s.audit.some(a=>a.event===e.id && a.action===action);
+                    const ack=has("ACKED_BY_CMD")||has("ACK")||has("IN_PROGRESS");
+                    const next=has("IN_PROGRESS")?"CLOSED":"IN_PROGRESS";
+                    return <div>
+                      <small>#{String(e.data.sosId ?? e.id)} • {has("CLOSED")?"Kapandı":has("IN_PROGRESS")?"Müdahalede":ack?"Komuta aldı":"Onay bekliyor"}</small>
+                      <small>Mesh {has("RADIO_SENT")?"✓":"—"} · Firebase {has("FIREBASE_SENT")?"✓":"—"}</small>
+                      {ack && !has("CLOSED") && <button onClick={()=>run("audit",{id:e.id,action:next,reason:"Komuta SOS"})}>{next==="CLOSED"?"Çağrıyı kapat":"Müdahaleye başla"}</button>}
+                    </div>
+                  })()}
                 </div>
                 {point(e.data) && (
                   <button onClick={() => focus(e.data as Point)}>
@@ -515,7 +563,8 @@ export function Desk({
         <div className="scroll">
           <SectorBrowser
             {...{
-              items,
+              items: items.map(e=>e.source==="LOCAL" && e.kind==="SEC" && s.pendingSites
+                ? {...e,data:{...e.data,conflictState:s.pendingSites[e.id] ?? "SYNCED"}} : e),
               selected,
               choose,
               people,
@@ -531,7 +580,7 @@ export function Desk({
               <div className="row">
                 <button
                   className={tool === "poly" ? "on" : ""}
-                  onClick={() => select("poly")}
+                  onClick={() => { editing.current = null; select("poly"); }}
                 >
                   Sektör çiz
                 </button>
@@ -558,12 +607,27 @@ export function Desk({
                         code: selected + "-" + n,
                       });
                     }
+                    editing.current = null;
                     select("site");
                   }}
                 >
                   Enkaz ekle
                 </button>
               </div>
+              <button className={tool==="pin"?"on":""} disabled={!polygon && tool!=="pin"}
+                onClick={()=>select(tool==="pin"?"":"pin")}>Nokta ekle</button>
+              {!polygon && <p role="status" className="yellow">Nokta eklemek için geçerli bir sektör çizin veya seçin.</p>}
+              {tool==="pin" && polygon && (
+                <div>
+                  <label><PointIcon kind={category}/> Sektör {selected}
+                    <select aria-label="Nokta türü" value={category} onChange={e=>categorySet(e.target.value)}>
+                      {Object.entries(symbols).map(([key,[name]])=><option key={key} value={key}>{name}</option>)}
+                    </select>
+                  </label>
+                  <input aria-label="Nokta adı" placeholder="Nokta adı (isteğe bağlı)" value={pinName} maxLength={100} onChange={e=>rename(e.target.value)}/>
+                  <button disabled={!points.length} onClick={()=>add("PIN",{...points[0],kind:category,name:pinName.trim()||symbols[category][0],
+                    sector:selected,sectorId:polygon.data.uid||polygon.packet})}>Noktayı kaydet</button>
+                </div>)}
               {tool === "poly" && (
                 <>
                   <label>
@@ -724,9 +788,14 @@ export function Desk({
         <div className="scroll">
           <h2>Operasyon Raporu</h2>
           <article>
+            <strong>{s.room.code}</strong>
+            <select aria-label="Rapor kapsamı" value={reportMode} onChange={e => setReportMode(e.target.value)}>
+              <option value="current">Güncel görünüm</option>
+              <option value="history">Tüm denetim geçmişi</option>
+            </select>
             <div className="row">
               {["gpx", "kml", "csv", "html"].map((f) => (
-                <button key={f} onClick={() => run("export", { format: f })}>
+                <button key={f} onClick={() => run("export", { format: f, mode: reportMode })}>
                   {f === "html" ? "Yazdır" : f.toUpperCase()}
                 </button>
               ))}
@@ -740,7 +809,7 @@ export function Desk({
             .map((a) => (
               <article key={a.event + a.action}>
                 #{a.event} •{" "}
-                {a.action === "ACK" ? "Alarm alındı" : "Kaldırıldı"}
+                {a.action === "DELETE" ? "Kaldırıldı" : ({ACK:"Alarm alındı",ACKED_BY_CMD:"Komuta aldı",IN_PROGRESS:"Müdahalede",CLOSED:"Kapandı",RADIO_SENT:"Telsize iletildi",FIREBASE_SENT:"Firebase onayı",CREATED:"Oluşturuldu",QUEUED:"Kuyrukta"} as Record<string,string>)[a.action]}
                 <small>
                   {new Date(a.ts).toLocaleString("tr-TR")} • {a.actor}
                 </small>

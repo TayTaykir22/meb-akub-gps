@@ -26,12 +26,24 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
             )
         }
         "enter" => {
-            enter(&mut c, s("code"), s("mode"), b["create"] == true, s("pass"))?;
+            enter_with_ttl(&mut c, s("code"), s("mode"), b["create"] == true, s("pass"), b["hours"].as_i64().unwrap_or(72))?;
         }
         _ => {
             let r = room(&c)?;
             ensure!(r.hash == h, "Oda değişti");
+            if !r.writable() {
+                ensure!(matches!(op,"leave"|"tiles"|"load"|"export"|"retry_firebase"|"extend"),"Arşiv salt okunur");
+            }
             match op {
+                "close" | "extend" => {
+                    ensure!(b["confirmed"] == true && s("pass") == "2494","Komuta onayı gerekli");
+                    let hours = if op=="close" { 0 } else {
+                        let n = b["hours"].as_i64().context("Saat girin")?;
+                        ensure!(r.mode=="DRILL" && (1..=72).contains(&n),"Geçersiz tatbikat süresi");
+                        n
+                    };
+                    cloud::lifecycle(&c,h,hours)?;
+                }
                 "retry_firebase" => {
                     put(&c, "manualSync", &uuid::Uuid::new_v4().to_string())?;
                 }
@@ -157,6 +169,15 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
                 "export" => {
                     let f = s("format");
                     ensure!(matches!(f, "gpx" | "kml" | "html" | "csv"));
+                    let history = match s("mode") {
+                        "current"=>false, "history"=>true, _=>bail!("Rapor kapsamını seçin"),
+                    };
+                    let preview=report::prepare(&c,h,f,history)?;
+                    let answer=rfd::MessageDialog::new()
+                        .set_title("Dışa aktarmayı onaylayın")
+                        .set_description(&preview.summary)
+                        .set_buttons(rfd::MessageButtons::OkCancel).show();
+                    if answer != rfd::MessageDialogResult::Ok { return Ok(V::Null); }
                     if let Some(p) = FileDialog::new()
                         .set_title("Raporu kaydet")
                         .set_file_name(format!("{}-{}.{}", r.code, now(), f))
@@ -167,7 +188,8 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
                             p.extension().is_some_and(|x| x.eq_ignore_ascii_case(f)),
                             "Dosya uzantısını kontrol edin"
                         );
-                        fs::write(p, report::render(&c, h, f)?)?;
+                        ensure!(room(&c)?.hash==h,"Oda değişti");
+                        fs::write(p, preview.body)?;
                         return Ok(json!(true));
                     }
                 }
@@ -193,7 +215,11 @@ async fn delete_saved_room(
     confirmed: bool,
 ) -> Result<String, String> {
     let h = hub.inner().clone();
-    perform(move || master::delete(&h, &room_hash, "room", &room_hash, &passcode, confirmed)).await
+    perform(move || {
+        ensure!(confirmed && passcode=="2494","Komuta onayı gerekli");
+        cloud::authorize(&h.connect()?,&room_hash,None)?;
+        master::delete(&h, &room_hash, "room", &room_hash, &passcode, confirmed)
+    }).await
 }
 #[tauri::command]
 async fn delete_entity_and_queue_sync(
@@ -206,7 +232,11 @@ async fn delete_entity_and_queue_sync(
 ) -> Result<String, String> {
     let h = hub.inner().clone();
     perform(move || {
-        ensure!(entity_type != "room");
+        ensure!(entity_type != "room" && confirmed && passcode=="2494","Komuta onayı gerekli");
+        cloud::authorize(&h.connect()?,&room_hash,None)?;
+        if matches!(entity_type.as_str(),"sector"|"worksite") {
+            return cloud::locked_delete(&h,&room_hash,&entity_type,&entity_id,&passcode,confirmed);
+        }
         master::delete(
             &h,
             &room_hash,
@@ -241,6 +271,16 @@ async fn deletion_audit(
                 audit::retry(&c, &room_hash)?;
             }
             "json" | "csv" => {
+                let tx=c.unchecked_transaction()?;
+                let count:i64=tx.query_row("SELECT count(*) FROM deletion_audit_log WHERE room_hash=?",[&room_hash],|row|row.get(0))?;
+                ensure!(count>0 || get(&tx,"room")?==room_hash,"Oda seçimini kontrol edin");
+                let data=audit::export(&tx,&room_hash,&action)?;
+                tx.commit()?;
+                if rfd::MessageDialog::new().set_title("Silme denetimi")
+                    .set_description(format!("Seçili oda {} • {} denetim kaydı",&room_hash[..12],count))
+                    .set_buttons(rfd::MessageButtons::OkCancel).show()!=rfd::MessageDialogResult::Ok {
+                    return Ok(V::Null);
+                }
                 let Some(path) = FileDialog::new()
                     .set_title("Silme denetimini dışa aktar")
                     .add_filter("Denetim", &[&action])
@@ -253,7 +293,6 @@ async fn deletion_audit(
                     path.extension().and_then(|s| s.to_str()) == Some(action.as_str()),
                     "Dosya uzantısı geçersiz"
                 );
-                let data = audit::export(&c, &room_hash, &action)?;
                 use std::io::Write;
                 let mut file = fs::File::create_new(path).context("Yeni bir dosya adı seçin")?;
                 file.write_all(&data)?;

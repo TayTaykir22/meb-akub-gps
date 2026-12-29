@@ -17,7 +17,7 @@ object Gis {
     private val gson = com.google.gson.Gson()
     private const val SITE_TAG = "AKUB-SITE/1 "
 
-    fun write(data: Dataset, kml: Boolean, out: OutputStream, geoid: Geoid) {
+    fun write(data: Dataset, kml: Boolean, out: OutputStream, geoid: Geoid, audit: List<String>? = null) {
         val exportPins =
             data.pins +
                 data.sites.map { site ->
@@ -85,6 +85,7 @@ object Gis {
             tag("kml") {
                 attr("xmlns", "http://www.opengis.net/kml/2.2")
                 tag("Document") {
+                    audit?.let { text("description", it.joinToString("\n")) }
                     exportPins.forEach {
                         kmlItem(it.name, it.note, it.kind.name, "Point", listOf(it.point))
                     }
@@ -111,6 +112,7 @@ object Gis {
                 attr("xmlns", "http://www.topografix.com/GPX/1/1")
                 attr("version", "1.1")
                 attr("creator", "MEB AKUB")
+                audit?.let { tag("metadata") { text("desc", it.joinToString("\n")) } }
                 exportPins.forEach { gpxPoint("wpt", it.point, it) }
                 data.shapes
                     .filter { it.points.isNotEmpty() }
@@ -254,11 +256,9 @@ object Gis {
             pins.filterNot { pin ->
                 if (pin.kind != Kind.INCIDENT || !pin.note.contains("\n" + SITE_TAG))
                     return@filterNot false
-                val site =
-                    gson.fromJson(
-                        pin.note.substringAfterLast("\n" + SITE_TAG),
-                        Worksite::class.java,
-                    )
+                val record = com.google.gson.JsonParser.parseString(pin.note.substringAfterLast("\n" + SITE_TAG)).asJsonObject
+                require(completeAssessment(record))
+                val site = gson.fromJson(record, Worksite::class.java)
                 require(
                     site.valid() &&
                         site.code == pin.name &&

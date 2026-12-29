@@ -28,14 +28,29 @@ private fun protobuf(bytes: ByteArray, tag: Int): ByteArray? {
                 if (field == tag) return bytes.copyOfRange(i, i + length)
                 i += length
             }
-            5 -> i += 4
+            5 -> {
+                if (field == tag) return bytes.copyOfRange(i,i+4)
+                i += 4
+            }
             else -> return null
         }
     }
     return null
 }
 
-internal fun fromRadio(bytes: ByteArray, op: Operation): Entry? =
+internal fun meshPeers(value:String): Map<String,String> {
+    if (value.isBlank()) return emptyMap()
+    val peers = mutableMapOf<String,String>()
+    for (item in value.split(',')) {
+        val pair=item.trim().split(':',limit=2)
+        require(pair.size==2 && pair[0].matches(Regex("![a-f0-9]{8}")) &&
+            pair[1].matches(Regex("[a-f0-9]{8}(:cmd)?")) && pair[0]!="!00000000")
+        require(peers.put(pair[0],pair[1])==null)
+    }
+    return peers
+}
+
+internal fun fromRadio(bytes: ByteArray, op: Operation, peers:Map<String,String> = emptyMap()): Entry? =
     runCatching {
             val mesh = protobuf(bytes, 18) ?: return null
             if (
@@ -43,6 +58,8 @@ internal fun fromRadio(bytes: ByteArray, op: Operation): Entry? =
                     protobuf(mesh, 24)?.decodeToString() != "0"
             )
                 return null
+            val node = "!" + (protobuf(mesh,13) ?: return null).reversed().joinToString("") { "%02x".format(it) }
+            val peer = peers[node] ?: return null
             val data = protobuf(mesh, 34) ?: return null
             if (protobuf(data, 8)?.decodeToString() !in listOf("1", "256")) return null
             val payload = protobuf(data, 18) ?: return null
@@ -55,8 +72,9 @@ internal fun fromRadio(bytes: ByteArray, op: Operation): Entry? =
                     s.last() == crc16(wire.substringBeforeLast('|').toByteArray())
             )
             val who = s[3]
+            require(peer.substringBefore(':') == who && s.all { it.isNotBlank() && !it.any(Char::isISOControl) })
             require(who.matches(Regex("[a-f0-9]{8}")) && who != sha(op.memberUid.orEmpty()).take(8))
-            val t = s[4].toLong() * 1000
+            val t = s[4].toUInt().toLong() * 1000
             require(t in 1..System.currentTimeMillis() + 300000)
             fun pos(i: Int) =
                 Pos(s[i].toDouble() / 1e6, s[i + 1].toDouble() / 1e6, null, t).also {
@@ -71,21 +89,23 @@ internal fun fromRadio(bytes: ByteArray, op: Operation): Entry? =
                         Packet(profile, message = s[5])
                     }
                     "SOS" -> {
-                        require(s.size == 11)
+                        require(s.size in 11..12)
                         Packet(
                             profile.copy(name = s[5]),
-                            message = "SOS • " + s[9],
+                            message = s[9],
+                            sosId = if (s.size==12) s[10] else sha(wire).take(16),
                             attached = pos(7),
                         )
+                    }
+                    "SACK" -> {
+                        require(s.size==8 && peer.endsWith(":cmd"))
+                        Packet(profile,sosId=s[5],phase=SosPhase.valueOf(s[6]))
                     }
                     "SEC" -> {
                         require(s.size == 12)
                         Packet(
                             profile,
-                            message =
-                                "${s[5]} • ASR-${s[6]} • ${s[7]} • " +
-                                    SiteState.valueOf(s[10]).label,
-                            attached = pos(8),
+                            sec = SecPatch(s[5],s[6].toInt(),Triage.valueOf(s[7]),SiteState.valueOf(s[10]),pos(8)),
                         )
                     }
                     "LOC" -> {
@@ -99,8 +119,19 @@ internal fun fromRadio(bytes: ByteArray, op: Operation): Entry? =
                     }
                     else -> return null
                 }
-            val kind = if (packet.location == null) "chat" else "live"
-            val key = if (kind == "live") "live" else "chat_" + sha(wire)
+            val kind = when(s[1]) {
+                "LOC" -> "live"
+                "SEC" -> "sec"
+                "SOS" -> "sos"
+                "SACK" -> "sos_state"
+                else -> "chat"
+            }
+            val key = when(kind) {
+                "live" -> "live"
+                "sec" -> "sec_" + packet.sec!!.code
+                "sos" -> "sos_" + packet.sosId
+                else -> kind + "_" + sha(wire)
+            }
             Entry(op.room, owner + "_" + key, owner, kind, Gson().toJson(packet), t).also {
                 require(decode(it) != null)
             }

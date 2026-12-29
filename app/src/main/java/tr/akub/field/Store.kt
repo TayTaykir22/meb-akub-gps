@@ -81,6 +81,13 @@ data class Dataset(
 
 @Dao
 abstract class FieldDao {
+    @Query("SELECT * FROM Pin WHERE roomId=:room ORDER BY id")
+    abstract suspend fun exportPins(room: String): List<Pin>
+    @Query("SELECT * FROM Path WHERE roomId=:room ORDER BY rowid")
+    abstract suspend fun exportPaths(room: String): List<Path>
+    @Query("SELECT v.* FROM Vertex v JOIN Path p ON p.uid=v.pathId WHERE p.roomId=:room ORDER BY v.seq")
+    abstract suspend fun exportVertices(room: String): List<Vertex>
+
     @Query("SELECT * FROM Pin ORDER BY id DESC") abstract fun pins(): Flow<List<Pin>>
 
     @Query("SELECT * FROM Report ORDER BY time DESC,id DESC")
@@ -143,14 +150,17 @@ class QueueMigration : androidx.room.migration.AutoMigrationSpec
             Operation::class,
             Entry::class,
             Pending::class,
+            SyncConflict::class,
             Tombstone::class,
         ],
-    version = 5,
+    version = 7,
     autoMigrations =
         [
             AutoMigration(from = 1, to = 2),
             AutoMigration(from = 2, to = 3),
             AutoMigration(from = 3, to = 4),
+            AutoMigration(from = 5, to = 6),
+            AutoMigration(from = 6, to = 7),
             AutoMigration(from = 4, to = 5, spec = QueueMigration::class),
         ],
 )
@@ -158,6 +168,14 @@ abstract class FieldDb : RoomDatabase() {
     abstract fun dao(): FieldDao
 
     abstract fun coordination(): CoordinationDao
+}
+
+data class RoomExport(val room: String, val code: String, val data: Dataset, val audit: List<String>?) {
+    val counts: String get() {
+        val sectors = data.shapes.count { it.path.stage != null }
+        return "$sectors sektör • ${data.sites.size} çalışma alanı • ${data.pins.size} nokta • " +
+            "${data.shapes.size - sectors} iz" + (audit?.let { " • ${it.size} geçmiş kaydı" } ?: "")
+    }
 }
 
 class MissionRepository(private val db: FieldDb) {
@@ -171,11 +189,26 @@ class MissionRepository(private val db: FieldDb) {
     val changes =
         combine(dao.pins(), dao.paths(), dao.vertices(), ::assemble).flowOn(Dispatchers.Default)
 
-    suspend fun snapshot() =
-        db.withTransaction {
-            assemble(dao.allPins(), dao.allPaths(), dao.allVertices())
-                .copy(sites = db.coordination().snapshotSites())
+    suspend fun snapshot(room: String, history: Boolean = false): RoomExport = db.withTransaction {
+        val ops = db.coordination()
+        val op = requireNotNull(ops.operation(room)?.takeIf { room.isNotBlank() && it.joined })
+        val paths = dao.exportPaths(room)
+        val sectors = paths.filter { it.stage != null }.mapTo(hashSetOf()) { it.uid }
+        val entries = ops.rows(room)
+        val peers = entries.filter { it.owner != "self" && it.kind in listOf("site","pin") }
+            .mapNotNull { decode(it)?.packet }
+        val pins = dao.exportPins(room) + peers.mapNotNull { it.pin }.filter { it.roomId == null || it.roomId == room }
+        val sites = (ops.exportSites(room) + peers.mapNotNull { it.site })
+            .filter { it.sector in sectors }.distinctBy { it.id }
+        val data = assemble(pins, paths, dao.exportVertices(room)).let {
+            it.copy(shapes = it.shapes.filter { s -> s.points.isNotEmpty() }, sites = sites)
         }
+        val audit = if (history) {
+            val gson = com.google.gson.Gson()
+            (entries + ops.marks(room) + ops.exportConflicts(room)).map { gson.toJson(it) }
+        } else null
+        RoomExport(room,op.code,data,audit)
+    }
 }
 
 class FieldApp : Application() {

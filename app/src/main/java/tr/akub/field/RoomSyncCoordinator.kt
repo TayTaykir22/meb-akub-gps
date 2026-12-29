@@ -34,8 +34,8 @@ fun Tombstone.member(uid: String) =
 fun blocked(row: Entry, uid: String, marks: List<Tombstone>): Boolean {
     val owner = if (row.owner == "self") uid else row.owner
     val id = if (row.owner == "self") uid + "_" + row.key else row.key
-    val packet = if (row.kind == "sector" || row.kind == "site") decode(row)?.packet else null
-    val code = packet?.site?.code ?: packet?.sector?.path?.name
+    val packet = if (row.kind in listOf("sector","site","sec")) decode(row)?.packet else null
+    val code = packet?.sec?.code ?: packet?.site?.code ?: packet?.sector?.path?.name
     return marks.any { m ->
         m.room == row.room &&
             when (m.type) {
@@ -65,7 +65,11 @@ internal suspend fun CoordinationDao.prune(room: String, uid: String, absent: Se
             p?.site?.let { purgeSite(room,it.id) }
             p?.pin?.let { purgePin(room,it.id) }
         }
-        p?.sector?.let { purgeSector(room,it.path.uid) }
+        val sector = p?.sector
+        if (sector != null) {
+            if (pending.any { key -> entry(room,key)?.let { decode(it)?.packet?.site?.sector } == sector.path.uid }) continue
+            purgeSector(room,sector.path.uid)
+        }
         if (p?.sector != null && sector(p.sector.path.uid)?.roomId == room) continue
         discard(room,row.key)
         remove(room,row.key)
@@ -83,6 +87,13 @@ internal suspend fun FieldDb.applyMarks(
     fresh.forEach { d.mark(it) }
     val all = previous + fresh
     val closed = all.any { it.type == "room" || it.member(uid) }
+    // Same Room transaction as the purge. The archive has no cascading parent FK.
+    if (fresh.isNotEmpty()) {
+        for (p in d.pending().filter { it.room == room && it.kind in listOf("site","sector") }) {
+            val row = d.entry(room,p.key) ?: continue
+            if (closed || blocked(row,uid,all)) d.preserve(row, "Silme öncesi gönderilmemiş kayıt")
+        }
+    }
     if (closed) {
         d.cancelPending(room)
         d.purgeEntries(room)
@@ -125,13 +136,15 @@ enum class Pathway(val title: String) {
 internal suspend fun routeSync(
     cloud: suspend () -> Boolean,
     mesh: suspend () -> Boolean,
+    report: (String) -> Unit = {},
 ): Pathway {
     suspend fun attempt(f: suspend () -> Boolean) =
         try {
             f()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            report(syncError(e))
             false
         }
     return when {
@@ -141,8 +154,38 @@ internal suspend fun routeSync(
     }
 }
 
+internal fun offlineRoom(code: String, saved: Operation?, uid: String?, scanned: Boolean,
+                         marks: List<Tombstone>, now: Long, provisional: String): Operation {
+    val h = roomKey(code)
+    require(marks.none { it.room == h && (it.type == "room" || it.type == "member" &&
+        (uid == null || it.member(uid))) })
+    if (saved != null) {
+        require(saved.code == code && saved.active(h, uid, now))
+        return saved
+    }
+    require(scanned)
+    // A code-only QR conveys no Firebase authority. Never infer a mode or publish before join.
+    return Operation(h, code, false, Long.MAX_VALUE, joined = true, memberUid = uid ?: provisional)
+}
+
+internal fun queuePriority(row: Entry): Int {
+    if (row.kind == "sos" || (row.kind == "profile" && decode(row)?.packet?.profile?.status == "Destek Lazım")) return 1
+    if (row.kind != "chat") return 0
+    val text = decode(row)?.packet?.message?.trimStart() ?: return 0
+    return if (text.startsWith("SOS", true) || text.startsWith("ACİL", true) ||
+        text.startsWith("Destek gerekli", true) || text.startsWith("Sağlık ekibi gerekli", true)) 1 else 0
+}
+
+// -1 is a durable quarantine. Transient transport errors never discard a revision.
+internal fun retryAt(attempt: Int, permanent: Boolean, now: Long): Long =
+    if (permanent && attempt >= 3) -1L else now + minOf(60_000L, 1000L shl (attempt - 1).coerceIn(0, 6))
+
+internal fun syncError(e: Throwable): String = "Eşitleme hatası • " +
+    ((e as? com.google.firebase.firestore.FirebaseFirestoreException)?.code?.name ?: e.javaClass.simpleName)
+
 class RoomSyncCoordinator(
     private val scope: CoroutineScope,
+    private val report: (String) -> Unit,
     private val cycle: suspend () -> Boolean,
 ) {
     private val wake =
@@ -159,7 +202,7 @@ class RoomSyncCoordinator(
                     cycle()
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {}
+                } catch (e: Exception) { report(syncError(e)) }
                 withTimeoutOrNull(4000) { wake.receive() }
             }
         }

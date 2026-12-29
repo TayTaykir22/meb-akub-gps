@@ -47,7 +47,9 @@ fun FieldMap(
     online: Boolean,
 ) {
     val c = LocalContext.current
-    val pack = vm.pack.takeIf { vm.local }
+    val pack = vm.pack?.takeIf { (vm.local || !online) && it.file.isFile }
+    val previous=remember { arrayOfNulls<MapView>(1) }
+    var legend by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var autoCenter by
@@ -86,10 +88,17 @@ fun FieldMap(
                 fun gridColor(argb: Long) = argb.toInt() xor if (pack == null) 0x00ffffff else 0
                 overlayManager.tilesOverlay.loadingBackgroundColor = gridColor(0xff101c28)
                 overlayManager.tilesOverlay.loadingLineColor = gridColor(0xff1c3040)
-                controller.setZoom(
-                    pack?.zoom?.toDouble() ?: if (fix != null || vm.focus != null) 16.0 else 6.0
-                )
-                controller.setCenter((vm.focus ?: pack?.center ?: fix?.p ?: Pos(39.0, 35.0)).geo())
+                val old=previous[0]
+                if (old!=null && vm.focus==null) {
+                    autoCenter=false
+                    controller.setZoom(old.zoomLevelDouble)
+                    controller.setCenter(old.mapCenter)
+                    mapOrientation=old.mapOrientation
+                } else {
+                    controller.setZoom(pack?.zoom?.toDouble() ?: if (fix != null || vm.focus != null) 16.0 else 6.0)
+                    controller.setCenter((vm.focus ?: pack?.center ?: fix?.p ?: Pos(39.0, 35.0)).geo())
+                }
+                previous[0]=this
                 overlays.add(
                     MapEventsOverlay(
                         object : MapEventsReceiver {
@@ -107,6 +116,28 @@ fun FieldMap(
                 overlays.add(RotationGestureOverlay(this))
             }
         }
+    LaunchedEffect(map,online) { map.setUseDataConnection(online && pack==null) }
+    var coverage by remember(map) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(map) {
+        if (pack==null) return@LaunchedEffect
+        var last:Pair<Int,List<Pos>>?=null
+        while (true) {
+            kotlinx.coroutines.delay(800)
+            if (map.width<=0 || map.height<=0) continue
+            val z=map.zoomLevelDouble.toInt()
+            val samples=listOf(0,map.width/2,map.width-1).flatMap { x ->
+                listOf(0,map.height/2,map.height-1).map { y ->
+                    val pt=map.projection.fromPixels(x,y)
+                    Pos(pt.latitude,pt.longitude,time=0)
+                }
+            }
+            if (last==(z to samples)) continue
+            last=z to samples
+            coverage=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { pack.covers(z,samples) }.getOrDefault(false)
+            }
+        }
+    }
     LifecycleResumeEffect(map) {
         map.onResume()
         onPauseOrDispose { map.onPause() }
@@ -170,7 +201,7 @@ fun FieldMap(
         map.invalidate()
     }
     // Fit once per route. Live fixes should never undo a manual pan.
-    LaunchedEffect(map, plan, routePoints.isNotEmpty()) {
+    LaunchedEffect(plan, routePoints.isNotEmpty()) {
         if (routePoints.size < 2) return@LaunchedEffect
         autoCenter = false
         withFrameNanos {}
@@ -203,6 +234,7 @@ fun FieldMap(
     ) {
         val overlays = map.overlays
         if (overlays.size > 2) overlays.subList(2, overlays.size).clear()
+        val icons=mutableMapOf<Kind,android.graphics.Bitmap>()
         fun line(pts: List<Pos>, color: Int, fill: Boolean) {
             if (pts.size < 2) return
             val geo = pts.map { it.geo() }
@@ -253,7 +285,12 @@ fun FieldMap(
                     setTextLabelFontSize((15 * c.resources.displayMetrics.density).toInt())
                     setTextLabelBackgroundColor(color)
                     setTextLabelForegroundColor(Ink.toArgb())
-                    setTextIcon(" $text ")
+                    if (pin!=null && pin.kind in pointPaths) {
+                        val bitmap=icons.getOrPut(pin.kind) { pin.kind.pointBitmap((34*c.resources.displayMetrics.density).toInt()) }
+                        icon=android.graphics.drawable.BitmapDrawable(c.resources,bitmap)
+                        setAnchor(0.5f,0.5f)
+                        title=pin.name
+                    } else setTextIcon(" $text ")
                     if (site?.state == SiteState.CLEARED) {
                         val original = (icon as android.graphics.drawable.BitmapDrawable).bitmap
                         val crossed = original.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
@@ -303,13 +340,13 @@ fun FieldMap(
                 mark(s.points.first(), s.path.name.take(12), s.path.stage!!.color.toInt(), null)
             }
         shared
-            .filter { it.row.kind == "pin" }
+            .filter { e -> e.row.kind=="pin" || (e.row.kind=="sec" && sites.none { it.code==e.packet.sec?.code }) }
             .forEach { entry ->
-                val p = entry.packet.pin ?: return@forEach
+                val p = entry.packet.sec?.pin() ?: entry.packet.pin ?: return@forEach
                 mark(
                     p.point,
-                    "◆ " + p.name.take(18),
-                    p.kind.color.toInt(),
+                    (if (entry.packet.sec!=null) "LoRa " else "◆ ") + p.name.take(18),
+                    (entry.packet.sec?.triage?.color ?: p.kind.color).toInt(),
                     p.copy(id = 0),
                     sharedKey = entry.row.key,
                 )
@@ -326,11 +363,11 @@ fun FieldMap(
             mark(s.point, "${s.code}  •  ${s.triage}", s.triage.color.toInt(), s.pin(), site = s)
         }
         markers.forEach { (id, pin) ->
-            val faded = pin.note.contains("Çevrimdışı - Son Konum")
+            val faded = stale(pin.point.time, now)
             mark(
                 pin.point,
                 "● " + pin.name + if (faded) " • Çevrimdışı - Son Konum" else "",
-                Mint.toArgb(),
+                (if (faded) Dim else Mint).toArgb(),
                 pin,
                 owner = id,
                 dim = faded,
@@ -450,6 +487,7 @@ fun FieldMap(
                     }
                 }
                 if (!full) {
+                    MapButton("Nokta simgeleri", {legend=true}) {Text("ⓘ")}
                     MapButton("Yakınlaştır", { map.controller.zoomIn() }) { Text("+") }
                     MapButton("Uzaklaştır", { map.controller.zoomOut() }) { Text("−") }
                     MapButton("Kuzeyi yukarı al", { map.mapOrientation = 0f }) { Text("K") }
@@ -477,13 +515,26 @@ fun FieldMap(
                     Text("Hedef artık paylaşılmıyor • Kapat")
                 }
             }
-            LabelOnMap(
+            val warning=when {
+                pack==null && !online -> "Çevrimdışı • Yerel arşiv yok, önbellek sınırlı"
+                coverage==false -> "Yerel karo kapsamı eksik • Yakınlaştırmayı kontrol edin"
+                pack!=null && !vm.local -> "Ağ yok • Yerel arşive geçildi"
+                else -> ""
+            }
+            LabelOnMap((if(warning.isBlank()) "" else warning+"\n") +
                 if (plan?.road != null) "© OpenStreetMap katkıcıları • OSRM / FOSSGIS"
                 else if (pack == null) "© OpenStreetMap katkıcıları • Önbellek / ağ"
                 else "Yerel arşiv • Çevrimdışı"
             )
         }
     }
+    if (legend) AlertDialog({legend=false},title={Title("Nokta simgeleri")},
+        text={ Column { pointPaths.keys.forEach { kind ->
+            Row(verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                PointIcon(kind)
+                Text(kind.label)
+            }
+        } } },confirmButton={Btn("Kapat"){legend=false}})
     if (manual)
         CoordinateDialog({ manual = false }) { p ->
             if (vm.drawing) vm.vertex(p) else vm.pending = p
@@ -561,6 +612,10 @@ fun CoordinateDialog(close: () -> Unit, save: (Pos) -> Unit) {
 
 @Composable
 fun PinDialog(vm: FieldModel, p: Pos, fix: Fix?, online: Boolean) {
+    val dataset by vm.data.collectAsState()
+    val room by vm.sync.room.collectAsState()
+    val choices=remember(dataset.shapes,room,p) { pointSectors(dataset.shapes,room,p) }
+    var sector by remember(choices) { mutableStateOf(choices.singleOrNull()?.path?.uid) }
     var kind by remember { mutableStateOf(Kind.INCIDENT) }
     var name by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
@@ -588,16 +643,23 @@ fun PinDialog(vm: FieldModel, p: Pos, fix: Fix?, online: Boolean) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             RadioButton(kind == k, { kind = k })
+                            PointIcon(k)
                             Text(k.label, color = androidx.compose.ui.graphics.Color(k.color))
                         }
                     }
+                if (kind in pointPaths) {
+                    if (sector==null) Label(POINT_SECTOR_REQUIRED,Amber)
+                    Actions { choices.forEach { shape ->
+                        Choice("Sektör "+shape.path.name,sector==shape.path.uid) {sector=shape.path.uid}
+                    } }
+                }
                 Field("Ad (isteğe bağlı)", name) { name = it }
                 Field("Not", note) { note = it }
             }
         },
         confirmButton = {
-            Btn("Kaydet") {
-                vm.save(Pin(name.trim().take(100).ifBlank { kind.label }, kind, p, note))
+            Btn("Kaydet",kind !in pointPaths || sector!=null) {
+                vm.save(Pin(name.trim().take(100).ifBlank { kind.label }, kind, p, note),sector)
             }
         },
         dismissButton = { Alt("İptal", close) },

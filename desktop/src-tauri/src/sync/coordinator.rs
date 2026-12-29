@@ -46,6 +46,10 @@ impl Hub {
         if version < 5 {
             c.execute_batch(include_str!("../../migrations/005_points.sql"))?;
         }
+        // Events are immutable. Keep the server receipt alongside the originating event.
+        c.execute_batch("CREATE TABLE IF NOT EXISTS edit_receipts(
+            event INTEGER PRIMARY KEY REFERENCES events(seq) ON DELETE CASCADE,
+            updated_by TEXT NOT NULL, server_ms INTEGER, state TEXT NOT NULL)")?;
         c.execute(
             "INSERT OR IGNORE INTO settings VALUES ('identity',?)",
             [Uuid::new_v4().to_string()],
@@ -84,6 +88,19 @@ pub struct Room {
     pub base: V,
     pub cursor: String,
 }
+// SQLite v5 keeps a non-null deadline. Zero means permanently closed.
+// Use an exactly representable JSON integer for an unlimited REAL room.
+pub const UNLIMITED: i64 = 9_007_199_254_740_991;
+pub fn deadline(mode: &str, stored: i64) -> i64 {
+    if mode == "REAL" && stored > 0 { UNLIMITED } else { stored }
+}
+impl Room {
+    pub fn writable(&self) -> bool { self.expires > now() }
+}
+pub fn drill_deadline(start: i64, hours: i64) -> Result<i64> {
+    ensure!((1..=72).contains(&hours), "Tatbikat süresi 1–72 saat olmalı");
+    start.checked_add(hours * 3_600_000).context("Süre geçersiz")
+}
 pub fn room(c: &Connection) -> Result<Room> {
     let h = get(c, "room")?;
     Ok(c.query_row("SELECT * FROM rooms WHERE hash=?", [h], |r| {
@@ -92,7 +109,7 @@ pub fn room(c: &Connection) -> Result<Room> {
             code: r.get(1)?,
             mode: r.get(2)?,
             creator: r.get(3)?,
-            expires: r.get(4)?,
+            expires: deadline(&r.get::<_,String>(2)?, r.get(4)?),
             cloud: r.get(5)?,
             bridge: r.get(6)?,
             port: r.get(7)?,
@@ -109,6 +126,9 @@ pub fn enter(
     create: bool,
     pass: &str,
 ) -> Result<String> {
+    enter_with_ttl(c, code, mode, create, pass, 72)
+}
+pub fn enter_with_ttl(c: &mut Connection, code: &str, mode: &str, create: bool, pass: &str, hours: i64) -> Result<String> {
     let code = code.trim().to_ascii_uppercase();
     ensure!(
         regex::Regex::new("^AKUB-[A-Z0-9]{4,24}$")?.is_match(&code),
@@ -126,7 +146,7 @@ pub fn enter(
     } else {
         tx.execute(
             "INSERT INTO rooms(hash,code,mode,creator,expires) VALUES(?,?,?,?,?)",
-            params![h, code, mode, create, now() + 259200000],
+            params![h, code, mode, create, if mode == "REAL" { UNLIMITED } else { drill_deadline(now(), hours)? }],
         )?;
     }
     tx.execute("UPDATE rooms SET cloud=1 WHERE hash=?", [&h])?;
@@ -217,18 +237,35 @@ fn enqueue(c: &Connection, id: i64, dest: &str, op: &str) -> Result<()> {
 }
 pub fn ingest(c: &mut Connection, room_hash: &str, e: &Event) -> Result<bool> {
     ensure!(
-        e.ts > 0 && e.ts <= now() + 300000 && !e.sender.is_empty(),
+        e.ts > 0 && (e.ts <= now() + 300000 || (e.source=="CLOUD" && matches!(e.kind.as_str(),"POLY"|"SEC"))) && !e.sender.is_empty(),
         "Zaman veya kimlik hatası"
     );
     let tx = c.transaction()?;
     let r = room(&tx)?;
     ensure!(r.hash == room_hash, "Oda değişti");
     ensure!(e.data.is_object(), "Kayıt geçersiz");
+    ensure!(r.writable() || e.source == "CLOUD", "Arşiv salt okunur");
     if e.source == "LOCAL" {
         ensure!(
-            e.author == get(&tx, "identity")? && r.expires > now(),
+            e.author == get(&tx, "identity")?,
             "Oda süresi doldu veya kimlik değişti"
         );
+    }
+    if e.source=="LOCAL" && e.kind=="PIN" && e.data["kind"]!="INCIDENT" {
+        ensure!(matches!(e.data["kind"].as_str(),Some("BASE"|"CLUE"|"HAZARD"|"OTHER")), "Nokta türü geçersiz");
+        let selected=e.data["sector"].as_str().context("Önce bir sektör seçin")?;
+        let poly=tx.query_row(&format!("{SELECT} WHERE e.room=? AND e.kind='POLY'
+            AND json_extract(e.data,'$.name')=? AND NOT EXISTS(SELECT 1 FROM audit WHERE event=e.seq AND action='DELETE')
+            ORDER BY e.seq DESC LIMIT 1"),params![room_hash,selected],Event::row)
+            .optional()?.context("Önce geçerli bir sektör seçin")?;
+        ensure!(!super::master::blocked(&tx,room_hash,&poly)? &&
+            matches!(poly.data["stage"].as_str(),Some("ACTIVE"|"PENDING"|"DONE")) &&
+            poly.data["uid"].as_str().unwrap_or(&poly.packet)==e.data["sectorId"].as_str().unwrap_or(""),
+            "Sektör değişti veya silindi. Yeniden seçin");
+        let ring=&poly.data["points"];
+        valid_sector(ring.as_array().filter(|v|v.len()>=3).context("Sektör sınırı geçersiz")?)?;
+        let (lat,lon)=point(&e.data)?;
+        ensure!(contains(ring,lat,lon)?, "Nokta seçilen sektörün dışında");
     }
     if super::master::blocked(&tx, room_hash, e)? {
         if e.source == "LOCAL" {
@@ -239,32 +276,88 @@ pub fn ingest(c: &mut Connection, room_hash: &str, e: &Event) -> Result<bool> {
     // Packet IDs identify revisions, not the Firestore document or Android primary key.
     let mut revision;
     let editable = e.source == "LOCAL" && matches!(e.kind.as_str(), "POLY" | "SEC");
-    let e = if editable {
+    let e = if (editable || e.source == "CLOUD") && matches!(e.kind.as_str(), "POLY" | "SEC") {
         let (field, pk) = if e.kind == "POLY" { ("name","uid") } else { ("code","id") };
+        let code = e.data[field].as_str().context("Kod gerekli")?;
         let previous = tx.query_row(
-            &format!("{SELECT} WHERE room=? AND kind=? AND json_extract(data,?)=? AND source IN ('LOCAL','CLOUD') ORDER BY ts DESC,seq DESC LIMIT 1"),
-            params![r.hash,e.kind,format!("$.{field}"),e.data[field].as_str()], Event::row
+            &format!("{SELECT} WHERE room=? AND kind=? AND json_extract(data,?)=? AND source IN ('LOCAL','CLOUD') ORDER BY seq DESC LIMIT 1"),
+            params![r.hash,e.kind,format!("$.{field}"),code], Event::row
         ).optional()?;
         revision = e.clone();
-        revision.data[pk] = json!(previous.as_ref().and_then(|old| old.data[pk].as_str()
-            .or_else(|| (old.source=="LOCAL").then_some(old.packet.as_str())))
-            .filter(|id| Uuid::parse_str(id).is_ok()).unwrap_or(&e.packet));
+        let base = previous.as_ref().and_then(|p| p.data["revision"].as_i64()).unwrap_or(0);
+        let old_id = previous.as_ref().and_then(|p| p.data[pk].as_str()
+            .or_else(|| (p.source=="LOCAL").then_some(p.packet.as_str())));
+        if editable {
+            ensure!(e.data["expectedSeq"].as_i64().is_none_or(|id| id==previous.as_ref().map_or(0,|p|p.id)), "Kod veya sürüm çakışması • Kaydı yeniden açın");
+            ensure!(e.data[pk].as_str().is_none_or(|id| Some(id)==old_id), "Kod çakışması");
+            ensure!(e.data["baseRevision"].as_i64().is_none_or(|n| n==base), "Sürüm çakışması");
+            revision.data[pk] = json!(old_id.unwrap_or(&e.packet));
+            revision.data["baseRevision"] = json!(base);
+            revision.data["revision"] = json!(base+1);
+            revision.data["deviceTime"] = json!(e.ts);
+            revision.data["updatedBy"] = json!(get(&tx,"cloudUid")?);
+            revision.data["conflictState"] = json!("PENDING");
+            if let Some(old) = &previous {
+                revision.data["legacyBaseTime"] = json!(old.data["deviceTime"].as_i64().unwrap_or(old.ts));
+            }
+        } else if let Some(old) = &previous {
+            let rev = e.data["revision"].as_i64().unwrap_or(0);
+            let other = old_id != e.data[pk].as_str() ||
+                (old.source=="CLOUD" && old.data["_field"]["key"] != e.data["_field"]["key"]);
+            if old.packet == e.packet { return Ok(false); }
+            let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox WHERE event=? AND dest='cloud' AND done=0)",[old.id],|row|row.get(0))?;
+            if other || (pending && rev >= base) || (rev == base && rev > 0 && old.source=="CLOUD") {
+                put(&tx,&format!("conflict-{}",r.hash),&format!("Çakışma • {code} • Kimlik veya sürüm farklı"))?;
+                tx.commit()?;
+                return Ok(false);
+            }
+            if rev < base || (rev == base && rev > 0) { return Ok(false); }
+        }
+        // ts orders the desktop projection only. Device clocks never decide CAS.
         if let Some(old) = previous { revision.ts = revision.ts.max(old.ts+1); }
         revision.data["updated_at_ms"] = json!(revision.ts);
         &revision
     } else { e };
-    if e.data.get("_field").is_some() {
+    if e.data.get("_field").is_some() && !matches!(e.kind.as_str(),"POLY"|"SEC") {
         let incoming = &e.data["_field"];
         let latest:Option<i64>=tx.query_row("SELECT max(ts) FROM events WHERE room=? AND sender=? AND json_extract(data,'$._field.key')=?",params![r.hash,e.sender,incoming["key"].as_str()],|row|row.get(0))?;
         if latest.is_some_and(|v| v >= e.ts) {
             return Ok(false);
         }
     }
-    let inserted=tx.execute("INSERT INTO events(room,sender,packet,author,kind,ts,source,data,logical) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",params![r.hash,e.sender,e.packet,e.author,e.kind,e.ts,e.source,e.data.to_string(),if let Some(key)=e.data["_field"]["key"].as_str(){hash(&format!("{room_hash}|{key}|{}",e.ts))}else{e.logical()}])?;
+    let alarm = e.kind=="SOS" && e.data["sosId"].is_string();
+    let inserted=tx.execute("INSERT INTO events(room,sender,packet,author,kind,ts,source,data,logical) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",params![r.hash,e.sender,e.packet,e.author,e.kind,e.ts,e.source,e.data.to_string(),if alarm {hash(&format!("{room_hash}|SOS|{}", e.data["sosId"]))}else if let Some(key)=e.data["_field"]["key"].as_str(){hash(&format!("{room_hash}|{key}|{}",if matches!(e.kind.as_str(),"POLY"|"SEC"){ e.packet.clone() }else{ e.ts.to_string() }))}else{e.logical()}])?;
     if inserted == 0 {
+        // A second transport confirms delivery without creating another alarm.
+        if alarm && matches!(e.source.as_str(),"MESH"|"CLOUD") {
+            tx.execute("INSERT OR IGNORE INTO audit(room,event,actor,action,ts,reason)
+                SELECT room,seq,?,?,?,? FROM events WHERE room=? AND kind='SOS' AND json_extract(data,'$.sosId')=?",
+                params![e.author,if e.source=="MESH" {"RADIO_SENT"} else {"FIREBASE_SENT"},now(),e.source,r.hash,e.data["sosId"].as_str()])?;
+            tx.commit()?;
+        }
         return Ok(false);
     }
     let id = tx.last_insert_rowid();
+    if e.kind == "SOS" {
+        for phase in ["CREATED","QUEUED",match e.source.as_str() {
+            "MESH" => "RADIO_SENT", "CLOUD" => "FIREBASE_SENT", _ => ""
+        }] {
+            if !phase.is_empty() {
+                tx.execute("INSERT INTO audit(room,event,actor,action,ts,reason) VALUES(?,?,?,?,?,?)",
+                    params![r.hash,id,e.author,phase,now(),e.source])?;
+            }
+        }
+    }
+    // A trusted command response may reach another console before the alarm.
+    if alarm || (e.kind=="SACK" && e.source=="CLOUD") {
+        tx.execute("INSERT OR IGNORE INTO audit(room,event,actor,action,ts,reason)
+            SELECT a.room,a.seq,b.author,json_extract(b.data,'$.phase'),b.ts,'Firebase'
+            FROM events a JOIN events b ON a.room=b.room
+            WHERE a.room=? AND a.kind='SOS' AND b.kind='SACK' AND b.source='CLOUD'
+              AND json_extract(a.data,'$.sosId')=? AND json_extract(b.data,'$.sosId')=?
+              AND json_extract(b.data,'$.phase') IN ('ACKED_BY_CMD','IN_PROGRESS','CLOSED')",
+            params![r.hash,e.data["sosId"].as_str(),e.data["sosId"].as_str()])?;
+    }
     if e.source == "LOCAL" {
         if matches!(e.kind.as_str(), "SEC" | "MSG" | "SOS") {
             e.wire(&r)?;
@@ -299,6 +392,12 @@ pub fn local(c: &mut Connection, expected: &str, kind: &str, mut v: V) -> Result
             );
         }
         "SOS" | "PIN" => {
+            if kind=="SOS" { v["sosId"]=json!(&hash(&packet)[..16]); }
+            else {
+                ensure!(v["name"].as_str().is_some_and(|n| !n.trim().is_empty() && n.encode_utf16().count()<=100),"Nokta adı geçersiz");
+                ensure!(v["note"].as_str().unwrap_or("").encode_utf16().count()<=1000,"Not çok uzun");
+                v["pinId"]=json!(i64::from_str_radix(&hash(&packet)[..13],16)?);
+            }
             point(&v)?;
         }
         "SEC" => {
@@ -349,7 +448,7 @@ pub fn local(c: &mut Connection, expected: &str, kind: &str, mut v: V) -> Result
                 v["stage"].as_str(),
                 Some("PENDING" | "ACTIVE" | "DONE")
             ));
-            v["uid"] = json!(packet);
+
             ensure!(v.to_string().len() < 18000, "Sektör çok büyük");
         }
         "LAYER" => {
@@ -438,16 +537,33 @@ fn contains(pts: &V, x: f64, y: f64) -> Result<bool> {
 pub fn audit(c: &mut Connection, h: &str, id: i64, action: &str, reason: &str) -> Result<()> {
     let tx = c.transaction()?;
     let r = room(&tx)?;
-    ensure!(r.hash == h);
+    ensure!(r.hash == h && r.writable(), "Arşiv salt okunur");
     let actor = get(&tx, "identity")?;
     let e = tx.query_row(
         &format!("{SELECT} WHERE e.room=? AND seq=?"),
         params![h, id],
         Event::row,
     )?;
-    match action {
-        "ACK" => ensure!(e.kind == "SOS", "Alarm değil"),
-        _ => bail!("Geçersiz işlem"),
+    ensure!(e.kind=="SOS","Alarm değil");
+    let action = if action=="ACK" {"ACKED_BY_CMD"} else {action};
+    let has = |phase:&str| tx.query_row("SELECT EXISTS(SELECT 1 FROM audit WHERE event=? AND action=?)",params![id,phase],|q|q.get::<_,bool>(0));
+    let ack = has("ACKED_BY_CMD")? || has("ACK")? || has("IN_PROGRESS")?;
+    ensure!(!has("CLOSED")?, "Çağrı kapalı");
+    ensure!(match action {
+        "ACKED_BY_CMD" => !ack && (e.source!="LOCAL" || has("RADIO_SENT")? || has("FIREBASE_SENT")?),
+        "IN_PROGRESS" => ack && !has("IN_PROGRESS")?,
+        "CLOSED" => has("IN_PROGRESS")? && !has("CLOSED")?,
+        _ => false
+    }, "Geçersiz SOS geçişi veya iletim bekleniyor");
+    if let Some(key) = e.data["sosId"].as_str() {
+        let packet=Uuid::new_v4().to_string();
+        let reply=Event::new(&short(&actor),&packet,"SACK",now(),"LOCAL",json!({"sosId":key,"phase":action}));
+        reply.wire(&r)?;
+        tx.execute("INSERT INTO events(room,sender,packet,author,kind,ts,source,data,logical) VALUES(?,?,?,?,'SACK',?,'LOCAL',?,?)",
+            params![h,reply.sender,packet,actor,reply.ts,reply.data.to_string(),hash(&packet)])?;
+        let seq=tx.last_insert_rowid();
+        enqueue(&tx,seq,"mesh","put")?;
+        enqueue(&tx,seq,"cloud","put")?;
     }
     tx.execute(
         "INSERT INTO audit(room,event,actor,action,ts,reason) VALUES(?,?,?,?,?,?)",
@@ -486,7 +602,13 @@ pub fn next(c: &Connection, r: &Room, mesh: bool) -> Result<Option<(i64, String,
     let sql = "SELECT e.seq,e.sender,e.packet,e.author,e.kind,e.ts,e.source,e.data,o.id,o.op
                FROM events e JOIN outbox o ON e.seq=o.event
                WHERE e.room=? AND o.done=0 AND o.retry<=? AND (o.dest=? OR o.dest=?)
-               ORDER BY (e.kind='SOS') DESC,o.id LIMIT 1";
+               AND (o.dest!='cloud' OR e.kind NOT IN ('POLY','SEC') OR NOT EXISTS(
+                 SELECT 1 FROM outbox older JOIN events prior ON prior.seq=older.event
+                 WHERE older.dest='cloud' AND older.done=0 AND older.id<o.id
+                 AND prior.room=e.room AND prior.kind=e.kind
+                 AND coalesce(json_extract(prior.data,'$.uid'),json_extract(prior.data,'$.id'))=
+                     coalesce(json_extract(e.data,'$.uid'),json_extract(e.data,'$.id'))))
+               ORDER BY (e.kind IN ('SOS','SACK')) DESC,o.id LIMIT 1";
     Ok(c.query_row(
         sql,
         params![
@@ -500,7 +622,14 @@ pub fn next(c: &Connection, r: &Room, mesh: bool) -> Result<Option<(i64, String,
     .optional()?)
 }
 pub fn mark(c: &Connection, id: i64, done: bool) -> Result<()> {
-    c.execute("UPDATE outbox SET attempt=attempt+1,done=?,retry=?+min(300000,2000*(1<<min(7,attempt))) WHERE id=? AND done=0",params![done,now(),id])?;
+    let tx=c.unchecked_transaction()?;
+    tx.execute("UPDATE outbox SET attempt=attempt+1,done=?,retry=?+min(300000,2000*(1<<min(7,attempt))) WHERE id=? AND done=0",params![done,now(),id])?;
+    if done {
+        tx.execute("INSERT OR IGNORE INTO audit(room,event,actor,action,ts,reason)
+          SELECT e.room,e.seq,e.author,CASE WHEN o.dest='mesh' THEN 'RADIO_SENT' ELSE 'FIREBASE_SENT' END,?,o.dest
+          FROM events e JOIN outbox o ON o.event=e.seq WHERE o.id=? AND e.kind IN ('SOS','SACK')",params![now(),id])?;
+    }
+    tx.commit()?;
     Ok(())
 }
 pub fn snapshot(c: &mut Connection, after: i64, expected: &str) -> Result<V> {
@@ -526,9 +655,10 @@ pub fn snapshot_since(c: &mut Connection, after: i64, expected: &str, revision: 
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let Ok(r) = room(c) else {
-        return Ok(json!({"rooms":history,"master":master}));
+        return Ok(json!({"rooms":history,"master":master,"tile":get(c,"tiles")?,
+            "ports":serde_json::from_str::<V>(&get(c,"ports")?).unwrap_or(json!([]))}));
     };
-    let list = c
+    let mut list = c
         .prepare(&format!(
             "{SELECT} WHERE room=? AND seq>? ORDER BY seq LIMIT 1500"
         ))?
@@ -537,6 +667,17 @@ pub fn snapshot_since(c: &mut Connection, after: i64, expected: &str, revision: 
             Event::row,
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !list.is_empty() && c.table_exists(None,"edit_receipts")? {
+        let mut receipts = c.prepare_cached("SELECT updated_by,server_ms,state FROM edit_receipts WHERE event=?")?;
+        for event in list.iter_mut().filter(|e| e.source=="LOCAL" && matches!(e.kind.as_str(),"POLY"|"SEC")) {
+            if let Some((user,stamp,state)) = receipts.query_row([event.id],|r|
+                Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?))).optional()? {
+                event.data["updatedBy"]=json!(user);
+                event.data["updatedAtServer"]=json!(stamp);
+                event.data["conflictState"]=json!(state);
+            }
+        }
+    }
     let audit=c.prepare("SELECT event,action,ts,reason,actor FROM audit WHERE room=?")?.query_map([&r.hash],|q|Ok(json!({"event":q.get::<_,i64>(0)?,"action":q.get::<_,String>(1)?,"ts":q.get::<_,i64>(2)?,"reason":q.get::<_,String>(3)?,"actor":q.get::<_,String>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     let links = c
         .prepare("SELECT node,sender FROM links WHERE room=?")?
@@ -544,6 +685,11 @@ pub fn snapshot_since(c: &mut Connection, after: i64, expected: &str, revision: 
             Ok((q.get::<_, String>(0)?, V::String(q.get(1)?)))
         })?
         .collect::<rusqlite::Result<serde_json::Map<_, _>>>()?;
+    let pending_sites=c.prepare("SELECT e.seq, o.retry FROM outbox o JOIN events e ON e.seq=o.event
+        WHERE e.room=? AND e.kind='SEC' AND e.source='LOCAL' AND o.dest='cloud' AND o.done=0")?
+        .query_map([&r.hash], |q| Ok((q.get::<_,i64>(0)?.to_string(),
+            json!(if q.get::<_,i64>(1)?==i64::MAX {"CONFLICT"} else {"PENDING"}))))?
+        .collect::<rusqlite::Result<serde_json::Map<_,_>>>()?;
     let pending: i64 = c.query_row(
         "SELECT count(*) FROM outbox o JOIN events e ON e.seq=o.event WHERE e.room=? AND done=0",
         [&r.hash],
@@ -551,6 +697,6 @@ pub fn snapshot_since(c: &mut Connection, after: i64, expected: &str, revision: 
     )?;
     let live = |k: &str| now() - get(c, k).unwrap_or_default().parse::<i64>().unwrap_or(0) < 35000;
     Ok(
-        json!({"lan":get(c,&format!("lan-{}",r.hash))?,"lanReady":get(c,"lanReady")?=="1","master":master,"room":r,"rooms":history,"self":get(c,"identity")?,"links":links,"events":list,"audit":audit,"queued":pending,"tileCenter":serde_json::from_str::<V>(&get(c,"tileCenter")?).unwrap_or_default(),"tile":get(c,"tiles")?,"ports":serde_json::from_str::<V>(&get(c,"ports")?).unwrap_or(json!([])),"state":SyncCoordinator::state(live("mesh"),live("cloud")),"mesh":live("mesh"),"cloud":live("cloud"),"meshError":get(c,"meshError")?,"grantWarning":get(c,"grantWarning")?,"cloudError":get(c,"cloudError")?}),
+        json!({"lan":get(c,&format!("lan-{}",r.hash))?,"lanReady":get(c,"lanReady")?=="1","master":master,"room":r,"rooms":history,"pendingSites":pending_sites,"confirmed":get(c,&format!("confirmed-{}",r.hash))?.parse::<i64>().ok(),"radioId":short(&get(c,"identity")?),"self":get(c,"identity")?,"links":links,"events":list,"audit":audit,"queued":pending,"tileCenter":serde_json::from_str::<V>(&get(c,"tileCenter")?).unwrap_or_default(),"tile":get(c,"tiles")?,"ports":serde_json::from_str::<V>(&get(c,"ports")?).unwrap_or(json!([])),"state":SyncCoordinator::state(live("mesh"),live("cloud")),"mesh":live("mesh"),"cloud":live("cloud"),"meshError":get(c,"meshError")?,"invalidWarning":([get(c,&format!("invalid-{}",r.hash))?,get(c,&format!("conflict-{}",r.hash))?].into_iter().filter(|v|!v.is_empty()).collect::<Vec<_>>().join(" • ")),"grantWarning":get(c,"grantWarning")?,"cloudError":get(c,"cloudError")?}),
     )
 }

@@ -342,12 +342,18 @@ class TrackService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        val recordingRoom = app.sync.room.value
         val path = Path("İz • " + stamp(System.currentTimeMillis()))
         app.gps.recording.value = path.uid
         scope.launch {
             try {
                 var previous: Fix? = null
                 app.gps.fix.filterNotNull().collect { f ->
+                    if (recordingRoom != app.sync.room.value) {
+                        app.gps.error.value = "Oda değişti • İz kaydı durduruldu"
+                        stopSelf()
+                        return@collect
+                    }
                     val old = previous
                     if (
                         f.fresh() &&
@@ -355,7 +361,7 @@ class TrackService : Service() {
                                 (f.elapsed - old.elapsed >= 3000 && route(old.p, f.p).meters >= 3))
                     ) {
                         if (old == null)
-                            app.sync.insert(Dataset(shapes = listOf(Shape(path, listOf(f.p)))))
+                            app.sync.insert(Dataset(shapes = listOf(Shape(path, listOf(f.p)))), recordingRoom)
                         else app.dao.append(listOf(Vertex(path.uid, f.p)))
                         previous = f
                     }

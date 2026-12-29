@@ -106,6 +106,7 @@ fun MarkerSheet(vm: FieldModel, d: Destination, fix: Fix?, online: Boolean) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                PointIcon(pin.kind)
                 Text(
                     pin.name,
                     Modifier.weight(1f),

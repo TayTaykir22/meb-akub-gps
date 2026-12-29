@@ -22,8 +22,46 @@ impl Mirror<'_> {
     fn url(&self, path: &str) -> String {
         format!("{}/{ROOT}/{path}", self.api)
     }
+    fn lock_code(&self, path: &str) -> Result<bool> {
+        if let Some(doc) = self.get(path)? {
+            if doc["fields"]["phase"] == sv("locked") {
+                ensure!(doc["fields"]["uid"] == sv(&self.auth.uid), "Silme kilidi başka bir komutada");
+                return Ok(true);
+            }
+            ensure!(self.marked(path)?, "Geçersiz silme kilidi");
+            return Ok(false);
+        }
+        request(self.client.patch(self.url(path)).bearer_auth(&self.auth.token)
+            .query(&[("currentDocument.exists","false")])
+            .json(&json!({"fields":{"phase":sv("locked"),"uid":sv(&self.auth.uid)}})))?;
+        Ok(true)
+    }
+
+    fn check_code(&self, room: &str, kind: &str, code: &str, expected: &BTreeSet<String>) -> Result<()> {
+        ensure!(expected.len() <= 1, "Kod çakışması");
+        self.list(&format!("rooms/{room}/entries"), |key,doc| {
+            let pair = self.logical_id(doc);
+            if matches!(doc["fields"]["kind"]["stringValue"].as_str(), Some("sector"|"site")) {
+                ensure!(pair.is_some(), "Kimliği doğrulanamayan kayıt");
+            }
+            if let Some((ty,id)) = pair {
+                check_target(kind,code,expected,key,&ty,&id)?;
+            }
+            Ok(())
+        })
+    }
     fn marker(&self, path: &str, ts: i64) -> Result<()> {
         let fields = json!({"actor":sv("desktop_command"),"uid":sv(&self.auth.uid),"deleted_at_ms":{"integerValue":ts.to_string()},"deletedAtMs":{"integerValue":ts.to_string()}});
+        if path.contains("/codes/") {
+            if let Some(doc) = self.get(path)? {
+                if doc["fields"]["phase"] == sv("locked") {
+                    request(self.client.patch(self.url(path)).bearer_auth(&self.auth.token)
+                        .query(&[("currentDocument.updateTime",string(&doc["updateTime"])?)])
+                        .json(&json!({"fields":fields})))?;
+                    return Ok(());
+                }
+            }
+        }
         let r = self
             .client
             .patch(self.url(path))
@@ -120,7 +158,7 @@ impl Mirror<'_> {
             self.marker(&root, j.time)?;
             // Fetch at most one page at a time. Keep successful deletes even if another
             // child fails. A retry re-lists survivors before attempting the parent.
-            for collection in ["entries", "members"] {
+            for collection in ["entries", "members", "claims"] {
                 let path = format!("{room}/{collection}");
                 let page = self.list(&path, |key, _| {
                     batch.record(self.erase(&format!("{path}/{key}")));
@@ -134,10 +172,14 @@ impl Mirror<'_> {
             return Ok(self.erase(&room)? || children);
         }
         let (mut docs, users) = j.targets()?;
+        if matches!(j.kind.as_str(),"sector"|"worksite") {
+            self.lock_code(&format!("{root}/codes/{}",j.id))?;
+            self.check_code(&j.room,&j.kind,&j.id,&docs)?;
+        }
         for marker in j.barriers(&users) {
             self.marker(&marker, j.time)?;
         }
-        if j.kind == "point" {
+        if matches!(j.kind.as_str(),"point"|"sector"|"worksite") {
             // A point is one author-scoped document, never a code or a category.
             for doc in docs {
                 self.marker(&format!("{root}/entries/{doc}"), j.time)?;
@@ -190,13 +232,17 @@ impl Mirror<'_> {
             members.insert(key.to_string());
             Ok(())
         })?;
+        let mut claims = false;
+        if jobs.iter().any(|j|j.kind=="room") && members.is_empty() && entries.is_empty() {
+            self.list(&format!("{room}/claims"),|_,_| { claims=true; Ok(()) })?;
+        }
         let mut missing = 0;
         let mut present = 0;
         let mut gaps = 0;
         for j in jobs {
             let (exists, protected) = if j.kind == "room" {
                 (
-                    !members.is_empty() || !entries.is_empty() || self.get(&room)?.is_some(),
+                    claims || !members.is_empty() || !entries.is_empty() || self.get(&room)?.is_some(),
                     frozen,
                 )
             } else {
@@ -358,10 +404,12 @@ fn finish(c: &Connection, j: &Job, result: Result<bool>) -> Result<()> {
             let http = e.downcast_ref::<reqwest::Error>();
             let code = http.and_then(|r| r.status()).map(|s| s.as_u16());
             let auth = matches!(code, Some(401 | 403))
+                || e.downcast_ref::<AuthCode>().is_some() || e.to_string() == IDENTITY_ERROR
+                || e.to_string() == "Masaüstü oda yetkisi devre dışı"
                 || e.downcast_ref::<keyring::Error>().is_some()
                 || e.to_string().contains("istemci anahtarı");
             let detail = if code == Some(403) {
-                format!("PERMISSION_DENIED (403) • Masaüstü UID ve desktop_grants oda yetkisini kontrol edin • {}", &j.room[..8])
+                format!("PERMISSION_DENIED (403) • desktop_devices kaydını ve desktop_grants oda yetkisini kontrol edin • {}", &j.room[..8])
             } else if auth || e.downcast_ref::<AuthCode>().is_some() {
                 diagnostic(&e)
             } else if let Some(n) = code {
@@ -391,6 +439,7 @@ pub(super) fn start(h: Hub) {
                 let Ok(_lock) = WORK.try_lock() else { break };
                 let Ok(Some(j)) = next_job(&c) else { break };
                 let result = authenticate(&c, &client, &mut auth).and_then(|a| {
+                    grant(&client,a,&j.room)?;
                     Mirror {
                         client: &client,
                         auth: a,
@@ -414,6 +463,46 @@ pub(super) fn start(h: Hub) {
         }
     });
 }
+fn check_target(kind:&str, code:&str, expected:&BTreeSet<String>, key:&str, ty:&str, id:&str) -> Result<()> {
+    ensure!(!(kind=="sector" && ty=="worksite" && id.split('-').next()==Some(code)),
+        "Sunucuda bağlı çalışma alanı var");
+    ensure!((ty==kind && id==code)==expected.contains(key), "Kod veya belge kimliği çakışması");
+    Ok(())
+}
+
+#[test]
+fn deletion_requires_exact_identity_and_no_children() {
+    let docs = BTreeSet::from(["a_sector_1".to_owned()]);
+    assert!(check_target("sector","A",&docs,"a_sector_1","sector","A").is_ok());
+    assert!(check_target("sector","A",&docs,"b_sector_2","sector","A").is_err());
+    assert!(check_target("sector","A",&docs,"a_sector_1","sector","B").is_err());
+    assert!(check_target("sector","A",&docs,"b_site_2","worksite","A-2").is_err());
+    assert!(check_target("sector","A",&docs,"b_site_2","worksite","AA-2").is_ok());
+}
+
+pub fn locked_delete(hub:&Hub, room:&str, kind:&str, code:&str, pass:&str, confirmed:bool) -> Result<String> {
+    ensure!(confirmed && pass=="2494" && matches!(kind,"sector"|"worksite") && valid_segment(code));
+    let client = client()?;
+    let auth = login_for(&client,&get(&hub.connect()?,"cloudUid")?)?;
+    grant(&client,&auth,room)?;
+    let mirror = Mirror { client:&client, auth:&auth, api:API };
+    let _guard = WORK.lock().unwrap_or_else(|e|e.into_inner());
+    let c = hub.connect()?;
+    if let Some(file) = c.query_row("SELECT backup FROM sync_deletions WHERE room_hash=? AND entity_type=? AND entity_id=?",
+        params![room,kind,code],|row|row.get::<_,String>(0)).optional()? { return Ok(file); }
+    let path = format!("room_deletions/{room}/codes/{code}");
+    ensure!(mirror.lock_code(&path)?, "Kod daha önce silindi");
+    let result = (|| {
+        let mut q = c.prepare("SELECT doc FROM event_mirrors WHERE room=? AND kind=? AND entity=?")?;
+        let docs = q.query_map(params![room,kind,code],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<BTreeSet<_>>>()?;
+        mirror.check_code(room,kind,code,&docs)?;
+        crate::sync::master::delete(hub,room,kind,code,pass,confirmed)
+    })();
+    if result.is_err() {
+        mirror.erase(&path).context("Silme iptal edildi, kilit kaldı • Yeniden deneyin")?;
+    }
+    result
+}
 fn client() -> Result<Client> {
     Ok(Client::builder()
         .timeout(Duration::from_secs(12))
@@ -430,6 +519,7 @@ pub fn verify_deletion_sync(h: &Hub, hash: &str) -> Result<V> {
     let client = client()?;
     let mut auth = None;
     let a = authenticate(&c, &client, &mut auth).map_err(|e| anyhow::anyhow!(diagnostic(&e)))?;
+    grant(&client,a,hash).context("Masaüstü oda yetkisi doğrulanamadı")?;
     Mirror {
         client: &client,
         auth: a,
@@ -458,6 +548,7 @@ mod tests {
             ("DELETE", format!("{entries}/u_live"), json!({})),
             ("GET", members.clone(), page(&format!("{members}/u"))),
             ("DELETE", format!("{members}/u"), json!({})),
+            ("GET", format!("{room}/claims"), json!({})),
             ("DELETE", room, json!({})),
         ];
         let handler = thread::spawn(move || -> Result<()> {

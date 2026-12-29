@@ -326,3 +326,15 @@
   background: var(--sar-ink);
   height: var(--sar-markerStrike);
 }
+
+.point-symbol { vertical-align:middle; border-radius:50%; padding:2px; flex:none }
+.point-key { position:absolute; z-index:500; left:54px; top:10px; padding:7px 10px;
+  font-size:12px; background:#0b151ff2; border-radius:6px; max-height:70%; overflow:auto }
+@container (max-width:360px) {
+  .point-key { left:10px; top:88px; max-height:calc(100% - 100px) }
+}
+.point-key summary {cursor:pointer}
+.point-key div {margin-top:6px}
+.person-toggle strong {overflow-wrap:anywhere}
+.person-toggle small {display:inline;font-size:11px}
+.confirmed {display:block;font-size:11px;color:#bbccdb;white-space:normal}

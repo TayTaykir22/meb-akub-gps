@@ -568,6 +568,7 @@ footer {
 .mapdot.base {
   background: #ffbc49;
 }
+.mapdot.stale { background: var(--muted); }
 .mapdot.site {
   border-radius: 3px;
 }

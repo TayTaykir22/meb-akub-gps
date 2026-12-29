@@ -59,10 +59,16 @@ fun TeamRoom(
     val repo = vm.sync
     val c = LocalContext.current
     val room by repo.room.collectAsStateWithLifecycle()
+    val operation by repo.operation.collectAsStateWithLifecycle()
+    val writable = operation?.takeIf { it.room == room }?.writable(now) == true
     val saved by repo.saved.collectAsStateWithLifecycle()
     val settings = c.getSharedPreferences("field", Context.MODE_PRIVATE)
     var devices by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
     var selected by remember { mutableStateOf(settings.getString("meshDevice", "").orEmpty()) }
+    val openAlarms=remember(entries) {
+        val closed=entries.filter { it.row.kind=="sos_state" && it.packet.phase==SosPhase.CLOSED }.map { it.packet.sosId }.toSet()
+        entries.filter { it.row.kind=="sos" && it.packet.sosId !in closed }.map { it.row.owner }.toSet()
+    }
     val requestBle =
         rememberLauncherForActivityResult(RequestPermission()) { ok ->
             if (ok) devices = repo.mesh.paired() else vm.message("Bluetooth izni gerekli")
@@ -78,6 +84,10 @@ fun TeamRoom(
     var name by rememberSaveable { mutableStateOf(profile.name) }
     var role by rememberSaveable { mutableStateOf(profile.role) }
     var invite by rememberSaveable { mutableStateOf("") }
+    var scannedCode by rememberSaveable { mutableStateOf("") }
+    val diagnostic by repo.diagnostic.collectAsStateWithLifecycle()
+    val conflicts by repo.conflicts.collectAsStateWithLifecycle()
+    val quarantined by repo.quarantined.collectAsStateWithLifecycle()
     var showQr by remember { mutableStateOf(false) }
     var leave by remember { mutableStateOf(false) }
     val file =
@@ -86,6 +96,7 @@ fun TeamRoom(
                 vm.work {
                     try {
                         invite = withContext(Dispatchers.IO) { readInvite(c, uri) }
+                        scannedCode = invite
                     } catch (e: Exception) {
                         vm.message("Geçerli bir oda QR kodu okunamadı")
                     }
@@ -104,21 +115,33 @@ fun TeamRoom(
     Column {
         Actions {
             Choice("Operasyon", view == 0) { view = 0 }
-            Choice("Sohbet", view == 1) { view = 1 }
+            Choice("SOS / Sohbet", view == 1) { view = 1 }
             Choice("SMS / QR", view == 2) { view = 2 }
         }
         when (view) {
             2 -> Team(vm, reports, fix)
             1 ->
                 if (room.isBlank()) Page { Label("Önce operasyon odasına katılın.") }
-                else Chat(vm, fix, entries, queued)
+                else Chat(vm, fix, entries, queued, writable)
             else ->
                 LazyColumn(
                     contentPadding = PaddingValues(14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item {
+                        conflicts.forEach { Label("Çakışma • " + it, Amber) }
+                        if (diagnostic.isNotEmpty()) Label("Son hata • " + diagnostic, Amber)
+                        if (quarantined > 0) Alt("Karantina ($quarantined) • Tekrar dene") {
+                            vm.work { repo.retryFailed() }
+                        }
                         Title(if (room.isEmpty()) "Odaya Katıl" else "Operasyon odası")
+                        if (room.isEmpty()) {
+                            Label("Saha hazırlık kontrolü")
+                            Label("GNSS • "+(if (fix?.raw==true) "Hazır" else "Kontrol edin")+
+                                "   Pil • "+c.battery().let { if (it<0) "—" else "%$it" })
+                            Label("Yerel harita • "+(if(vm.pack?.file?.isFile==true) "Yüklü" else "Yok")+
+                                "   LoRa • "+(if(selected.isEmpty()) "Seçilmedi" else "Cihaz seçili"))
+                        }
                         Label(
                             notice.ifEmpty { "Oda kodu veya QR ile katılın" } +
                                 " • Bekleyen $queued",
@@ -130,13 +153,13 @@ fun TeamRoom(
                             Field("Ad / çağrı kodu", name) { name = it.take(24) }
                             Actions { roles.forEach { r -> Choice(r, role == r) { role = r } } }
                             Actions {
-                                if (room.isNotEmpty())
+                                if (writable)
                                     Btn("Profili kaydet", name.isNotBlank()) {
                                         vm.work { repo.update(name.trim(), role, profile.status) }
                                     }
                                 Label("Pil %${c.battery()}")
                             }
-                            if (room.isNotEmpty()) {
+                            if (writable) {
                                 Label("DURUM")
                                 statuses.chunked(2).forEach { pair ->
                                     Actions {
@@ -157,13 +180,13 @@ fun TeamRoom(
                             Block {
                                 Label("Davet kodunu yalnızca yetkili kişilerle paylaşın.")
                                 saved
-                                    .filter { it.expires > now }
                                     .forEach { op ->
-                                        Alt(op.code + " • Kayıtlı oda") {
+                                        Alt(op.code + if (op.writable(now)) " • Kayıtlı oda" else " • Arşiv") {
                                             invite = op.code
                                         }
                                     }
                                 Field("Operasyon kodu", invite) {
+                                    scannedCode = ""
                                     invite = it.uppercase(Locale.ROOT).trim().take(29)
                                 }
                                 Actions {
@@ -173,7 +196,7 @@ fun TeamRoom(
                                             runCatching { roomKey(invite) }.isSuccess,
                                     ) {
                                         vm.work {
-                                            repo.enter(invite, name.trim(), role)
+                                            repo.enter(invite, name.trim(), role, invite == scannedCode)
                                             if (repo.room.value.isNotBlank()) vm.tab = 1
                                         }
                                     }
@@ -210,6 +233,17 @@ fun TeamRoom(
                                         devices = emptyList()
                                     }
                                 }
+                                if (room.isNotBlank()) {
+                                    var peers by remember(room) { mutableStateOf(settings.getString("peers."+room,"").orEmpty()) }
+                                    Label("Gönderen • " + sha(operation?.memberUid.orEmpty()).take(8))
+                                    Field("İzinli cihazlar • !1234abcd:89abcdef[:cmd]", peers) { peers=it }
+                                    Alt("Cihaz izinlerini kaydet") {
+                                        if (runCatching { meshPeers(peers) }.isSuccess) {
+                                            settings.edit().putString("peers."+room,peers).apply()
+                                            vm.message("Oda cihaz izinleri kaydedildi")
+                                        } else vm.message("Virgülle ayırın • Komuta için :cmd ekleyin")
+                                    }
+                                }
                                 Label(
                                     "Özel Meshtastic kanalı 0 • Tam kayıtlar merkez bağlantısını bekler."
                                 )
@@ -223,7 +257,7 @@ fun TeamRoom(
                                 ModeBadge(repo, room)
                                 Title(code)
                                 Actions {
-                                    Alt("QR kod") { showQr = true }
+                                    if (operation?.mode != null && writable) Alt("QR kod") { showQr = true }
                                     Alt("Kopyala") { c.copyText(code) }
 
                                     Alt("Ayrıl") { leave = true }
@@ -247,7 +281,7 @@ fun TeamRoom(
                                                 )
                                             else start()
                                         },
-                                        enabled = true,
+                                        enabled = writable,
                                     )
                                 }
                                 Label(
@@ -261,9 +295,16 @@ fun TeamRoom(
                             }
                         }
                         item { Title("Ekip üyeleri • ${crew.size}") }
-                        items(crew, key = { it.owner }) { m ->
+                        items(crew.sortedByDescending { m ->
+                            val flags=m.alerts(openAlarms,now)
+                            flags.size + (if ("SOS" in flags) 8 else 0)
+                        }, key = { it.owner }) { m ->
+                            var expanded by rememberSaveable(room,m.owner) { mutableStateOf(false) }
                             Block {
-                                Text(m.profile.name + " • " + m.profile.role)
+                                val flags=m.alerts(openAlarms,now)
+                                Alt(m.profile.name+" "+flags.joinToString(" • ")+(if(expanded)" ▴" else " ▾")) { expanded=!expanded }
+                                if (expanded) {
+                                Text(m.profile.role)
                                 Label(
                                     m.profile.status +
                                         " • Pil %" +
@@ -279,6 +320,7 @@ fun TeamRoom(
                                     )
                                     Alt("Haritada göster") { vm.lock(m.marker(now)!!, m.owner) }
                                 } else Label("Konum paylaşılmıyor")
+                                }
                             }
                         }
                         item { Title("Ekip işaretleri") }
@@ -341,8 +383,17 @@ fun TeamRoom(
 }
 
 @Composable
-private fun Chat(vm: FieldModel, fix: Fix?, entries: List<DisplayEntry>, pending: Int) {
+private fun Chat(vm: FieldModel, fix: Fix?, entries: List<DisplayEntry>, pending: Int, writable: Boolean) {
     var text by rememberSaveable { mutableStateOf("") }
+    var confirm by remember { mutableStateOf<String?>(null) }
+    confirm?.let { room ->
+        AlertDialog(onDismissRequest={confirm=null}, title={Text("SOS gönderilsin mi?")},
+            text={Text("Güncel konumunuz acil çağrıyla paylaşılacak.")},
+            confirmButton={Btn("SOS Gönder") {
+                confirm=null
+                vm.work { vm.sync.sos(requireNotNull(fix?.p) { "Güncel konum bekleniyor" },room) }
+            }}, dismissButton={Alt("Vazgeç") {confirm=null}})
+    }
     var attach by rememberSaveable { mutableStateOf(false) }
     fun send(body: String) {
         if (attach && fix == null) {
@@ -360,9 +411,10 @@ private fun Chat(vm: FieldModel, fix: Fix?, entries: List<DisplayEntry>, pending
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item {
+        if (writable) item {
             Block {
                 Label("Taktik sohbet • Bekleyen işlem $pending")
+                Btn("SOS • Acil çağrı") { confirm=vm.sync.room.value }
                 Field("Mesaj", text) { text = it.take(500) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(attach, { attach = it })
@@ -379,6 +431,21 @@ private fun Chat(vm: FieldModel, fix: Fix?, entries: List<DisplayEntry>, pending
                         )
                         .forEach { quick -> Alt(quick) { send(quick) } }
                 }
+            }
+        }
+        items(entries.filter { it.row.kind=="sos" }, key={it.row.key}) { e ->
+            val id=e.packet.sosId
+            val related=entries.filter { it.packet.sosId==id }
+            val receipts=related.filter { it.row.kind=="receipt" }.map { it.packet.message }
+            val mesh="RADIO_SENT" in receipts || e.row.owner.startsWith("mesh")
+            val cloud="FIREBASE_SENT" in receipts || (e.row.owner!="self" && !e.row.owner.startsWith("mesh"))
+            val phase=sosPhase(related,mesh)
+            val label=if (phase==SosPhase.QUEUED && cloud) "Komuta onayı bekleniyor" else phase.label
+            Block {
+                Label("SOS • "+e.packet.profile.name+" • "+label,Amber)
+                Text(e.packet.message.orEmpty()+" • #"+id)
+                Label("Mesh "+(if(mesh)"✓" else "—")+" • Firebase "+(if(cloud)"✓" else "—")+" • "+stamp(e.row.time))
+                e.packet.attached?.let { p -> Alt(dd(p)) { vm.lock(Pin("SOS",Kind.TEAM,p)) } }
             }
         }
         items(entries.filter { it.row.kind == "chat" }, key = { it.row.key }) { e ->

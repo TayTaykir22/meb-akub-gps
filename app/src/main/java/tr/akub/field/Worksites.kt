@@ -33,7 +33,7 @@ fun Choice(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-fun Stamp(site: Worksite) {
+fun Stamp(site: Worksite, row:Entry?=null) {
     val tint = Color(site.triage.color)
     val date =
         Instant.ofEpochMilli(site.modified)
@@ -71,6 +71,16 @@ fun Stamp(site: Worksite) {
         }
         Text(site.triage.name, color = tint, fontWeight = FontWeight.Black, fontSize = 28.sp)
         Label(site.state.label, tint)
+        row?.let {
+            val source=when { it.owner=="self"->"Bu cihaz"; it.owner.startsWith("mesh")->"LoRa"; else->"Firebase" }
+            val status=when {
+                it.conflictState=="PENDING"->"Onay bekliyor"
+                it.conflictState=="CONFLICT"->"Çakışma"
+                it.updatedAtServer!=null || it.revision>0 ->"Eşitlendi"
+                else->"Onay bilinmiyor"
+            }
+            Label("$source • $status • r"+it.revision)
+        }
         Text("L ${site.living}    D ${site.deceased}    Beklenen ${site.trapped?:"?"}")
     }
 }
@@ -111,9 +121,9 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String) {
             team = team.trim(),
             triage = triage ?: site.triage,
             asr = level,
-            living = living.toIntOrNull() ?: 0,
-            deceased = dead.toIntOrNull() ?: 0,
-            trapped = expected.toIntOrNull(),
+            living = living.toIntOrNull() ?: site.living,
+            deceased = dead.toIntOrNull() ?: site.deceased,
+            trapped = expected.toIntOrNull() ?: site.trapped,
             hazardsMask = mask,
             state = status,
             modified = System.currentTimeMillis(),
@@ -159,7 +169,7 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String) {
                     Title("Kazazede sayıları")
                     Counter("Canlı çıkarılan (L)", living) { living = it }
                     Counter("Vefat eden, çıkarılan (D)", dead) { dead = it }
-                    Counter("Beklenen / mahsur (boşsa bilinmiyor)", expected) { expected = it }
+                    Counter(if (site.trapped == null) "Beklenen / mahsur (boşsa bilinmiyor)" else "Beklenen / mahsur (sayı gerekli)", expected) { expected = it }
                     Title("Tehlikeler")
                     hazards.forEachIndexed { i, label ->
                         Row(
@@ -188,8 +198,8 @@ fun SiteEditor(vm: FieldModel, site: Worksite, data: Dataset, room: String) {
                         "Kaydet",
                         triage != null &&
                             draft.valid() &&
-                            living.isNotEmpty() &&
-                            dead.isNotEmpty() &&
+                            living.toIntOrNull() != null && dead.toIntOrNull() != null &&
+                            (expected.toIntOrNull() != null || (expected.isBlank() && site.trapped == null)) &&
                             (height.isBlank() || h != null),
                     ) {
                         vm.saveSite(draft)

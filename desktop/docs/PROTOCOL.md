@@ -15,7 +15,8 @@ A1|TYPE|roomPrefix|senderShortId|tsSec|BODY|CRC
 LOC BODY = callsign|role|latE6|lonE6|altM|battery|mode|status
 SEC BODY = worksiteCode|asrLevel|triage|latE6|lonE6|status
 MSG BODY = text
-SOS BODY = callsign|role|latE6|lonE6|text
+SOS BODY = callsign|role|latE6|lonE6|text|sosId
+SACK BODY = sosId|phase
 ~~~
 
 * The literal A1 is the short version marker. TYPE is uppercase. All fields are mandatory. Use ASCII pipes, no embedded pipes, blank fields or control characters. Encode human text as UTF-8 without case conversion. Reuse exactly the same text across both transports.
@@ -37,6 +38,12 @@ A1|SEC|0123456789ab|89abcdef|1700000000|B-4a|3|C|1000000|-2000000|ACTIVE|FD99
 
 ## Delivery and security
 
-Deduplicate by full room, originating sender and packet ID. For multi-transport replay also match sender, type, original second and the semantic content in Event::logical. MSG uses text, LOC uses rounded position and status, SOS uses position and text, SEC uses code, ASR, triage and state. Avoid sending two distinct updates with the same semantic key in one second. A compact packet cannot carry all rich cloud metadata. First accepted representation wins for identical logical events. The desktop keeps older history and orders the map by event time.
+Deduplicate by full room, originating sender and packet ID. For multi-transport replay also match sender, type, original second and the semantic content in Event::logical. MSG uses text, LOC uses rounded position and status, SOS uses the full room and sosId, SEC uses code, ASR, triage and state. Avoid sending two distinct updates with the same semantic key in one second. A compact packet cannot carry all rich cloud metadata. First accepted representation wins for identical logical events. The desktop keeps older history and orders the map by event time.
 
-The checksum only detects corruption. Short IDs, prefixes and radio payloads provide no authentication or authority to delete. Use a dedicated private channel per operation with separately provisioned keys. Channel indices are local to the connected radio. Non-A1 radio telemetry has no room identity. Verify physical device assignments before linking. An SOS acknowledgement records local operator action only. A successful queue status means acceptance by the local radio, not delivery to a responder.
+The checksum only detects corruption. Short IDs, prefixes and radio payloads provide no authentication or authority to delete. Use a dedicated private channel per operation with separately provisioned keys. Channel indices are local to the connected radio. Non-A1 radio telemetry has no room identity. Verify physical device assignments before linking. Bind each originating !node to its eight-hex sender in the room. Android accepts SACK only from an explicitly configured !node:sender:cmd pair. SACK uses port 256. SOS IDs are 16 lowercase hex digits generated once per alert (first 16 hex characters of SHA-256 of a random UUID string). For legacy SOS frames without IDs, receivers use the same hash prefix of the complete wire bytes including CRC. Each command transition queues an immutable SACK and a Firebase sos_state entry. Lifecycle is CREATED → QUEUED → RADIO_SENT → ACKED_BY_CMD → IN_PROGRESS → CLOSED. Firebase delivery is independent and allows command acknowledgement without claiming RADIO_SENT. Apply the highest confirmed command phase even when packets arrive out of order. Android RADIO_SENT means a successful BLE characteristic write. A successful queue status means acceptance by the local radio, not delivery to a responder.
+SOS / SACK interoperability vectors
+
+~~~
+A1|SOS|0123456789ab|89abcdef|1700000000|Ali|Arama|41000000|26000000|Acil|abcdef0123456789|24D9
+A1|SACK|0123456789ab|89abcdef|1700000000|abcdef0123456789|ACKED_BY_CMD|22E4
+~~~

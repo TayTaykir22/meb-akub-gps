@@ -1,4 +1,6 @@
-import { pointId, pointLabel } from "./model";
+import { PointIcon } from "./PointIcon";
+import { symbol, symbols, fallbackLayer } from "./mapPolicy";
+import { pointId, pointLabel, staleFix } from "./model";
 import { DeleteButton } from "./Master";
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
@@ -64,6 +66,7 @@ export function measure(pts: Point[]) {
 const labels: Record<string, string> = {
   base: "Komuta noktasını seçin",
   poly: "Sektör köşelerini işaretleyin",
+  pin: "Seçilen sektör içinde nokta işaretleyin",
   site: "Enkaz konumunu seçin",
   measure: "Ölçüm noktalarını seçin",
   sos: "Acil konumu seçin",
@@ -99,6 +102,16 @@ export default function TacticalMap({
     [full, expand] = useState(false),
     [rev, refresh] = useState(0),
     [missing, miss] = useState(false);
+  const [fallback, dropped] = useState(false);
+  const centered = useRef("");
+  useEffect(() => {
+    const offline = () => {
+      if (layer !== "local") { dropped(true); setLayer("local"); }
+    };
+    if (!navigator.onLine) offline();
+    window.addEventListener("offline", offline);
+    return () => window.removeEventListener("offline", offline);
+  }, [layer]);
   const [pinKey, pickPin] = useState("");
   const selectedPin = items.find(e => e.kind === "PIN" && pointId(e) === pinKey);
   useEffect(() => { pickPin(""); }, [s.room.hash, tool]);
@@ -141,7 +154,7 @@ export default function TacticalMap({
         return;
       }
       if (tool)
-        setPoints(["site", "sos"].includes(tool) ? [p] : [...points, p]);
+        setPoints(["site", "pin", "sos"].includes(tool) ? [p] : [...points, p]);
     };
     m.on("click", click);
     return () => {
@@ -149,13 +162,15 @@ export default function TacticalMap({
     };
   }, [tool, points, run]);
   useEffect(() => {
-    if (focus && point(focus)) map.current!.setView(ll(focus), 16);
+    // A moving marker can leave the pointer between press and release.
+    if (focus && point(focus)) map.current!.setView(ll(focus), 16, { animate: false });
   }, [focus]);
   useEffect(() => {
     miss(false);
     if (layer === "local" && !s.tile) return;
     const m = map.current!;
-    if (layer === "local" && s.tileCenter && (rev || !s.room.base)) {
+    if (layer === "local" && !fallback && s.tileCenter && centered.current !== s.tile + rev && (rev || !s.room.base)) {
+      centered.current=s.tile + rev;
       const [a, b, z] = s.tileCenter;
       m.setView([a, b], z);
     }
@@ -176,19 +191,27 @@ export default function TacticalMap({
               : "Yerel arşiv",
       },
     );
-    let count = 0;
+    let count = 0, failed = 0;
     tiles
       .on("loading", () => {
-        count = 0;
+        count = failed = 0;
       })
       .on("tileload", () => count++)
-      .on("load", () => miss(count === 0))
+      .on("tileerror", () => failed++)
+      .on("load", () => {
+        miss(failed>0 || count===0);
+        if (layer!==fallbackLayer(layer,navigator.onLine,failed,count)) {
+          dropped(true);
+          setLayer("local");
+        }
+      })
       .addTo(m);
     return () => {
+      tiles.off("load");
       tiles.remove();
     };
   }, [layer, s.tile, rev]);
-  const freshness = people.map((p) => Number(now - p.last > 180000)).join("");
+  const freshness = people.map((p) => Number(staleFix(p, now))).join("");
   useEffect(() => {
     const m = map.current!,
       g = L.layerGroup().addTo(m);
@@ -279,7 +302,14 @@ export default function TacticalMap({
             mark.cleared,
           );
         } else if (e.kind === "PIN") {
-          const mk = marker(d,pointLabel(e),"site","◆");
+          const spec=symbol(e.data.kind);
+          const mk = marker(d,pointLabel(e),"site",spec ? "" : "◆");
+          const el=mk.getElement()?.querySelector<HTMLElement>(".mapdot");
+          if (spec && el) {
+            el.style.background=spec[1];
+            el.dataset.category=e.data.kind;
+            el.innerHTML='<svg width="21" height="21" viewBox="0 0 24 24"><path d="'+spec[2]+'" fill="none" stroke="#08131e" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+          }
           if (!tool) mk.on("click", () => pickPin(pointId(e)));
         }
       }
@@ -295,10 +325,10 @@ export default function TacticalMap({
           }).addTo(g);
         marker(
           p.pos,
-          p.name,
-          p.type,
+          p.name + (staleFix(p, now) ? " • Eski GPS" : "") + (p.off ? " • Telefon konum paylaşımı kapalı" : ""),
+          staleFix(p, now) ? "stale" : p.type,
           p.type === "radio" ? "◉" : p.type === "app" ? "▯" : "✣",
-          now - p.last > 180000,
+          staleFix(p, now),
         );
       }
     for (const a of alarms)
@@ -351,6 +381,7 @@ export default function TacticalMap({
   const choose = async (folder: boolean) => {
     if (await run("tiles", { folder }).catch(() => false)) {
       setLayer("local");
+      dropped(false);
       refresh((v) => v + 1);
     }
   };
@@ -360,7 +391,7 @@ export default function TacticalMap({
         <select
           aria-label="Harita kaynağı"
           value={layer}
-          onChange={(e) => setLayer(e.target.value)}
+          onChange={(e) => {dropped(false); setLayer(e.target.value)}}
         >
           <option value="local">Yerel harita</option>
           <option value="osm">OSM • Çevrimiçi</option>
@@ -385,7 +416,7 @@ export default function TacticalMap({
       <div className="map-viewport">
         <div className={"canvas " + (tool ? "cross" : "")} ref={div} />
         {selectedPin && <article className="point-popup" aria-label="Nokta ayrıntıları">
-          <div className="line"><strong>{pointLabel(selectedPin)}</strong>
+          <div className="line"><strong><PointIcon kind={selectedPin.data.kind}/> {pointLabel(selectedPin)}</strong>
             <button aria-label="Kapat" onClick={() => pickPin("")}>×</button></div>
           {selectedPin.data.note && <p>{String(selectedPin.data.note)}</p>}
           <div className="line"><code>{Number(selectedPin.data.lat).toFixed(6)}, {Number(selectedPin.data.lon).toFixed(6)}</code>
@@ -393,6 +424,10 @@ export default function TacticalMap({
               done={() => {pickPin(""); void run("snapshot");}}/>
           </div>
         </article>}
+        <details className="point-key">
+          <summary>Nokta simgeleri</summary>
+          {Object.keys(symbols).map(k=><div key={k}><PointIcon kind={k}/> {symbols[k][0]}</div>)}
+        </details>
         <div className="mapbuttons">
           <button
             title="Komuta noktası belirle"
@@ -419,11 +454,11 @@ export default function TacticalMap({
             İz
           </button>
         </div>
-        {!tool && ((layer === "local" && !s.tile) || missing) && (
-          <div className="mapnote">
-            {missing
-              ? "Bu görünüm için karo yok"
-              : "Çevrimdışı altlık için MBTiles veya XYZ açın"}
+        {(fallback || (layer === "local" && !s.tile) || missing) && (
+          <div className="mapnote" style={tool ? {bottom:112}:undefined}>
+            {fallback && "Ağ veya karo servisi yok • "}
+            {layer==="local" && !s.tile ? "MBTiles / XYZ arşivi seçilmedi" :
+              missing ? "Bu görünümde karo kapsamı eksik" : "Yerel harita etkin"}
           </div>
         )}
         {tool && (

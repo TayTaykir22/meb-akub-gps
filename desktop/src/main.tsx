@@ -1,3 +1,4 @@
+import { compactHistory } from "./history";
 import { MasterBar } from "./Master";
 import { themeVars } from "./insaragTheme";
 import { SavedRooms } from "./SavedRooms";
@@ -70,6 +71,7 @@ function Lobby({
   const [create, change] = useState(false),
     [code, invite] = useState(""),
     [mode, choose] = useState(""),
+    [hours, duration] = useState(72),
     [pass, key] = useState("");
   return (
     <main className="lobby">
@@ -89,12 +91,18 @@ function Lobby({
               Yerel haritalar, LoRa telsiz ağı ve ekip haberleşmesi tek ekranda.
             </p>
           </div>
+          <details>
+            <summary>Saha hazırlık kontrolü</summary>
+            <p>Harita • {s.tile ? "Yerel arşiv seçili" : "Yerel arşiv seçilmedi"}</p>
+            <p>USB • {s.ports?.length || 0} bağlantı noktası</p>
+            {["Oda kodu ve mod doğrulandı","Harita kapsamı ve telsiz kanalı kontrol edildi","Güç ve yedek pil hazır"].map(t=><label key={t}><input type="checkbox"/> {t}</label>)}
+          </details>
           <MasterBar s={s} />
         </div>
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            run("enter", { create, mode, code, pass });
+            run("enter", { create, mode, code, pass, hours });
           }}
         >
           <div className="tabs">
@@ -156,6 +164,12 @@ function Lobby({
               <option value="REAL">Gerçek Operasyon</option>
             </select>
           </label>
+          {create && mode === "DRILL" && (
+            <label>Tatbikat süresi (saat)
+              <input type="number" min={1} max={72} required value={hours || ""}
+                onChange={e => duration(Number(e.target.value))} />
+            </label>
+          )}
           {create ? (
             <label>
               Oda oluşturma şifresi
@@ -198,6 +212,8 @@ function Dashboard({
     [points, setPoints] = useState<Point[]>([]),
     [tool, setTool] = useState(""),
     [focus, go] = useState<Point>(),
+    [action, manage] = useState<"close" | "extend">(),
+    [sending, busy] = useState(false),
     [bridge, ask] = useState(false);
   useEffect(() => {
     const timer = setInterval(() => tick(Date.now()), 1000);
@@ -207,7 +223,7 @@ function Dashboard({
     const del = new Set(
       s.audit.filter((a) => a.action === "DELETE").map((a) => a.event),
     );
-    const seen = new Set(s.audit.map((a) => a.event));
+    const seen = new Set(s.audit.filter(a => ["ACK","ACKED_BY_CMD","IN_PROGRESS","CLOSED"].includes(a.action)).map((a) => a.event));
     const events = s.events
       .filter((e) => !del.has(e.id))
       .sort((a, b) => a.ts - b.ts || a.id - b.id);
@@ -249,7 +265,7 @@ function Dashboard({
           </div>
           <div className={"status " + (s.mesh || s.cloud ? "green" : "yellow")}>
             <i />
-            {states[s.state]}
+            <div>{states[s.state]}<small className="confirmed">Son Firebase onayı • {s.confirmed ? new Date(s.confirmed).toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}) : "—"}</small></div>
           </div>
           <button className="clock" onClick={() => clock(!utc)}>
             <Clock3 />
@@ -304,14 +320,17 @@ function Dashboard({
             <ShieldCheck />
             {s.queued} bekliyor
           </span>
+          {r.mode === "DRILL" && r.expires > 0 &&
+            <button onClick={() => manage("extend")}>Süreyi uzat</button>}
+          {r.expires > now && <button onClick={() => manage("close")}>Arşivle</button>}
           <MasterBar s={s} />
         </nav>
-        {(r.expires <= now || s.meshError || s.cloudError || s.grantWarning) && (
+        {(r.expires <= now || s.meshError || s.cloudError || s.grantWarning || s.invalidWarning) && (
           <div className="warning">
             {r.expires <= now
-              ? "Oda süresi doldu • Kayıtlar salt okunur"
-              : [s.meshError, s.cloudError, s.grantWarning].filter(Boolean).join(" • ")}
-            {(s.cloudError || s.grantWarning) && r.expires > now && (
+              ? r.expires === 0 ? "Arşiv • Kayıtlar salt okunur" : "Tatbikat süresi doldu • Kayıtlar salt okunur"
+              : [s.meshError, s.cloudError, s.grantWarning, s.invalidWarning].filter(Boolean).join(" • ")}
+            {(s.cloudError || s.grantWarning || s.invalidWarning) && r.expires > now && (
               <button onClick={() => void run("retry_firebase")}>Bağlantıyı Yeniden Dene</button>
             )}
           </div>
@@ -373,6 +392,34 @@ function Dashboard({
         {...{ events, items, points, tool, select }}
         focus={jump}
       />
+      {action && (
+        <div className="veil">
+          <form className="dialog" role="dialog" aria-modal="true" aria-label="Operasyon yönetimi"
+            onSubmit={async e => {
+              e.preventDefault();
+              if (sending) return;
+              const data = new FormData(e.currentTarget);
+              busy(true);
+              try {
+                await run(action, { confirmed: true, pass: data.get("pass"), hours: Number(data.get("hours")) });
+                manage(undefined);
+              } catch (err) { error(String(err)); }
+              finally { busy(false); }
+            }}>
+            <h2>{r.code} • {action === "close" ? "Operasyonu arşivle" : "Tatbikatı uzat"}</h2>
+            {action === "close" ?
+              <p>Oda kalıcı olarak salt okunur olacak. Bekleyen saha kayıtları aktarılamaz. Tüm ekiplerin eşitlemesini kontrol edin.</p> :
+              <label>Bitiş {new Date(r.expires).toLocaleString("tr-TR")} • Eklenecek saat
+                <input name="hours" type="number" min={1} max={72} defaultValue={24} required />
+              </label>}
+            <label>Komuta şifresi <input name="pass" type="password" autoComplete="off" required /></label>
+            <div className="row">
+              <button type="button" disabled={sending} onClick={() => manage(undefined)}>Vazgeç</button>
+              <button className="primary" disabled={sending}>{action === "close" ? "Kalıcı olarak arşivle" : "Uzat"}</button>
+            </div>
+          </form>
+        </div>
+      )}
       {bridge && (
         <div className="veil">
           <article className="dialog">
@@ -451,7 +498,7 @@ function App() {
           s.master?.revision === prev.master?.revision
         ) {
           const inc = s.events;
-          s.events = inc.length ? prev.events.concat(inc) : prev.events;
+          s.events = inc.length ? compactHistory(prev.events.concat(inc), s.audit, latest, point) : prev.events;
           if (s.audit.length === prev.audit.length) s.audit = prev.audit;
           if (JSON.stringify(s.links) === JSON.stringify(prev.links))
             s.links = prev.links;

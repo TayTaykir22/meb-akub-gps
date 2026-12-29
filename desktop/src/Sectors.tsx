@@ -1,3 +1,4 @@
+import { PointIcon } from "./PointIcon";
 import { pointLabel } from "./model";
 import { useState, useRef, useEffect, type ReactNode } from "react";
 import { ArrowLeft, Crosshair, MapPin, ScanLine } from "lucide-react";
@@ -146,6 +147,9 @@ export function WorksiteCard({
           ))}
         </div>
       </div>{" "}
+      <small>Kaynak • {({LOCAL:"Komuta",MESH:"LoRa",CLOUD:"Firebase",LAN:"Merkez"} as Record<string,string>)[entry.source] || "Bilinmiyor"} · {
+        d.conflictState==="CONFLICT"?"Çakışma":entry.source==="MESH"?"Kısmi":d.conflictState==="SYNCED" || d.updatedAtServer || entry.source==="CLOUD"?"Eşitlendi":"Onay bekliyor"
+      }{entry.patchSource && entry.source!=="MESH" ? " · Kısmi LoRa güncellemesi":""}{d.revision ? " · r"+d.revision : ""}</small>
       {pos && (
         <>
           <div className="coord-switch">
@@ -279,7 +283,7 @@ export function SectorBrowser({
         <article key={e.id}>
           <div className="line">
             <strong>
-              {String(
+              {e.kind==="PIN" && <PointIcon kind={e.data.kind}/>} {String(
                 e.kind === "PIN" ? pointLabel(e) : e.data.name ||
                   (e.kind === "LAYER" ? "Harita katmanı" : "İşaret"),
               )}

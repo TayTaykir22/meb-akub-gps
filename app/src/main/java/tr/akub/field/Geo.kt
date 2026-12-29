@@ -78,7 +78,7 @@ fun grid(p: Pos): Grid? {
     val col = "ABCDEFGHJKLMNPQRSTUVWXYZ"[(zone - 1) % 3 * 8 + east.toInt() / 100000 - 1]
     val row = "ABCDEFGHJKLMNPQRSTUV"[(north.toInt() / 100000 + if (zone % 2 == 0) 5 else 0) % 20]
     return Grid(
-        "$zone${if(lat<0) "S" else "N"} ${east.f(1)} E  ${north.f(1)} N",
+        "%02d%s (%c) %d E %d N".format(Locale.US, zone, if (lat<0) "S" else "N", band, east.roundToInt(), north.roundToInt()),
         "%02d%c %c%c %05d %05d"
             .format(Locale.US, zone, band, col, row, east.toInt() % 100000, north.toInt() % 100000),
     )

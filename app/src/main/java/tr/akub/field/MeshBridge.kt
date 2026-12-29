@@ -42,6 +42,12 @@ internal fun compact(op: Operation, row: Entry): ByteArray? {
     val person = p.profile
     val (kind, parts) =
         when {
+            row.kind == "sos" -> {
+                val point = p.attached ?: return null
+                val parts = listOf(person.name, person.role, coord(point.lat), coord(point.lon), "Acil", p.sosId!!)
+                return radioFrame("SOS",op.room,who,row.time/1000,parts)
+                    ?: radioFrame("SOS",op.room,who,row.time/1000,listOf(who,"SAR")+parts.drop(2))
+            }
             site != null ->
                 "SEC" to
                     listOf(
@@ -119,7 +125,8 @@ class MeshBridge(private val app: FieldApp) {
     private val from = UUID.fromString("2c55e69e-4993-11ed-b878-0242ac120002")
     @Volatile private var received = byteArrayOf()
     private val to = UUID.fromString("f75c76d2-129e-4dad-a1dd-7866124401e7")
-    private var ready = false
+    @Volatile private var ready = false
+    val connected get() = ready && link != null
     private var mtu = 23
     private var events = Channel<Int>(8)
 
@@ -195,6 +202,7 @@ class MeshBridge(private val app: FieldApp) {
         op: Operation,
         rows: List<Entry>,
         sharing: Boolean,
+        onSent: suspend (Entry) -> Unit,
         incoming: suspend (List<Entry>) -> Unit,
     ): Boolean {
         val address = app.prefs.getString("meshDevice", "").orEmpty()
@@ -203,23 +211,24 @@ class MeshBridge(private val app: FieldApp) {
             withTimeout(9000) {
                 val g = connect(address)
                 val read = g.getService(service).getCharacteristic(from)
+                val peers = meshPeers(app.prefs.getString("peers."+op.room,"").orEmpty())
                 val frames = mutableListOf<Entry>()
                 for (i in 1..12) {
                     check(g.readCharacteristic(read) && events.receive() == 5)
                     if (received.isEmpty()) break
-                    fromRadio(received, op)?.let { frames.add(it) }
+                    fromRadio(received, op, peers)?.let { frames.add(it) }
                 }
                 if (frames.isNotEmpty()) incoming(frames)
                 val now = SystemClock.elapsedRealtime()
-                if (last != 0L && now - last < 15000) return@withTimeout true
+                if (last != 0L && now - last < 15000) return@withTimeout false
                 sent.entries.removeAll { now - it.value > 180000 }
-                for (row in rows.sortedBy { it.kind == "live" }) {
+                for (row in rows.sortedWith(compareByDescending<Entry> { it.kind=="sos" }.thenByDescending { queuePriority(it) }.thenBy { it.kind=="live" })) {
                     if (
                         row.kind == "live" &&
                             (!sharing || System.currentTimeMillis() - row.time !in 0..30000)
                     )
                         continue
-                    val data = compact(op, row) ?: continue
+                    val data = compact(op, row)?.takeIf { it.isNotEmpty() } ?: continue
                     val k = eventKey(op.room, row.key, row.time)
                     if (k in sent) continue
                     val bytes = toRadio(data)
@@ -230,9 +239,10 @@ class MeshBridge(private val app: FieldApp) {
                     check(g.writeCharacteristic(ch) && events.receive() == 4)
                     last = now
                     sent[k] = now
-                    break
+                    onSent(row)
+                    return@withTimeout true
                 }
-                true
+                false
             }
         } catch (e: Exception) {
             close()

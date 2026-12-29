@@ -4,32 +4,42 @@ service cloud.firestore {
     function signed() { return request.auth != null; }
     function uid() { return request.auth.uid; }
     function root(r) { return /databases/$(database)/documents/rooms/$(r); }
+    function device() { return /databases/$(database)/documents/desktop_devices/$(request.auth.uid); }
+    function registered() { return signed() && get(device()).data.enabled == true; }
     // Only admins enroll a desktop. A disabled grant cannot be re-created by a client.
     match /desktop_grants/{desktop}/rooms/{r} {
-      allow get: if signed() && uid() == desktop;
-      allow create: if signed() && uid() == desktop && r.matches('^[0-9a-f]{64}$')
+      allow get: if registered() && uid() == desktop;
+      allow create: if registered() && uid() == desktop && r.matches('^[0-9a-f]{64}$')
         && request.resource.data == {'enabled': true}
-        && get(/databases/$(database)/documents/desktop_devices/$(desktop)).data.enabled == true
         && get(root(r)).data.owner == desktop && !gone(r);
     }
     function command(r) {
-      return signed() && r.matches('^[0-9a-f]{64}$')
+      return registered() && r.matches('^[0-9a-f]{64}$')
         && get(/databases/$(database)/documents/desktop_grants/$(request.auth.uid)/rooms/$(r)).data.enabled == true;
     }
     function gone(r) { return exists(/databases/$(database)/documents/room_deletions/$(r)); }
     function removed(r,t,id) {
       return exists(/databases/$(database)/documents/room_deletions/$(r)/$(t)/$(id));
     }
-    function active(r) {
-      return signed() && !gone(r) && get(root(r)).data.expires > request.time;
+    function open(d) {
+      return d.get('closed',false) == false && (d.get('mode','') == 'REAL' || d.expires > request.time);
     }
-    function member(r) {
-      let p = /databases/$(database)/documents/rooms/$(r)/members/$(request.auth.uid);
-      return active(r) && !removed(r,'members',uid()) && exists(p) && get(p).data.get('active',true) == true;
+    function active(r) { return signed() && !gone(r) && open(get(root(r)).data); }
+    function writer(r) {
+      return (!exists(device()) && getAfter(root(r)).data.owner != uid()) || command(r);
     }
+    function deleting(r) {
+      return command(r) && (gone(r) || active(r));
+    }
+    function enrolled(r) {
+      let p = get(/databases/$(database)/documents/rooms/$(r)/members/$(request.auth.uid));
+      return signed() && !gone(r) && !removed(r,'members',uid()) && p != null
+        && p.data.uid == uid() && p.data.get('active',true) == true;
+    }
+    function member(r) { return enrolled(r) && exists(root(r)); }
     function marker(r) {
       let d=request.resource.data;
-      return command(r) && d.keys().hasOnly(['actor','uid','deletedAtMs','deleted_at_ms'])
+      return deleting(r) && d.keys().hasOnly(['actor','uid','deletedAtMs','deleted_at_ms'])
         && d.actor=='desktop_command' && d.uid==uid() && d.deletedAtMs is int && d.deletedAtMs>0 && d.get('deleted_at_ms',d.deletedAtMs)==d.deletedAtMs;
     }
     match /room_deletions/{r} {
@@ -38,30 +48,67 @@ service cloud.firestore {
       match /{t}/{key} {
         allow get: if (signed() && t == 'members' && key == uid()) || member(r) || command(r);
         allow list: if t in ['entries','codes','members'] && (member(r) || command(r));
-        allow create: if t in ['entries','members','codes'] && marker(r);
+        // A lock has no deletion timestamp. Only a committed marker is permanent.
+        function lock() {
+          return t == 'codes' && key.matches('^[A-Z]{1,3}(-[1-9][0-9]{0,4}[a-z]?)?$')
+            && request.resource.data == {'phase':'locked','uid':uid()} && command(r) && active(r);
+        }
+        allow create: if (t in ['entries','members'] && marker(r)) || lock();
+        allow update: if t == 'codes' && resource.data.get('phase','') == 'locked' && resource.data.uid == uid() && marker(r);
+        allow delete: if t == 'codes' && resource.data.get('phase','') == 'locked'
+          && resource.data.uid == uid() && command(r);
       }
     }
     match /rooms/{room} {
       allow get: if signed() && room.matches('^[0-9a-f]{64}$');
-      allow create: if signed() && room.matches('^[0-9a-f]{64}$') && !gone(room)
+      allow create: if registered() && room.matches('^[0-9a-f]{64}$') && !gone(room)
         && request.resource.data.keys().hasOnly(['owner','expires','mode'])
         && request.resource.data.mode in ['DRILL','REAL']
         && request.resource.data.owner == uid()
-        && request.resource.data.expires is timestamp
-        && request.resource.data.expires > request.time
-        && request.resource.data.expires <= request.time + duration.value(73,'h');
+        && (request.resource.data.mode == 'REAL' ? request.resource.data.expires == null :
+          request.resource.data.expires is timestamp && request.resource.data.expires > request.time
+          && request.resource.data.expires <= request.time + duration.value(72,'h'));
+      function lifecycle() {
+        let d = request.resource.data;
+        let old = resource.data;
+        let changed = d.diff(old).affectedKeys();
+        return old.get('closed',false) == false && (
+          (changed.hasOnly(['closed']) && d.closed == true) ||
+          (changed.hasOnly(['expires']) && old.mode == 'DRILL' && d.expires is timestamp
+            && d.expires > request.time && d.expires > old.expires
+            && d.expires <= (old.expires > request.time ? old.expires : request.time) + duration.value(72,'h')));
+      }
+      allow update: if command(room) && !existsAfter(/databases/$(database)/documents/room_deletions/$(room)) && lifecycle();
       allow delete: if command(room) && gone(room);
       match /members/{user} {
         allow create, update: if signed() && user == uid() && !gone(room) && !removed(room,'members',user)
-          && getAfter(root(room)).data.expires > request.time
+          && open(getAfter(root(room)).data) && writer(room)
           && request.resource.data.keys().hasOnly(['uid','active']) && request.resource.data.uid == uid()
           && request.resource.data.get('active',true) is bool;
-        allow delete: if command(room) && (gone(room) || removed(room,'members',user));
+        allow delete: if deleting(room) && (gone(room) || removed(room,'members',user));
         allow read: if member(room) || command(room);
       }
+      match /claims/{code} {
+        allow read: if member(room) || command(room);
+        allow create: if enrolled(room) && writer(room) && active(room)
+          && request.resource.data.keys().hasOnly(['docId'])
+          && request.resource.data.docId.matches('^[A-Za-z0-9_-]+$')
+          && getAfter(/databases/$(database)/documents/rooms/$(room)/entries/$(request.resource.data.docId)).data.entityKey == code
+          && (getAfter(/databases/$(database)/documents/rooms/$(room)/entries/$(request.resource.data.docId)).data.owner == uid() || command(room));
+        allow delete: if gone(room) && command(room);
+      }
       match /entries/{id} {
+        function versioned(d) {
+          return !(d.kind in ['sector','site']) || (
+            d.baseRevision is int && d.revision is int &&
+            d.baseRevision == (resource == null ? 0 : resource.data.get('revision',0))
+            && d.revision == d.baseRevision + 1 && d.conflictState == 'SYNCED'
+            && d.updatedAtServer == request.time && d.deviceTime == d.time
+            && d.updatedBy == uid() && d.updated_at_ms == d.time
+            && getAfter(/databases/$(database)/documents/rooms/$(room)/claims/$(d.entityKey)).data.docId == id);
+        }
         function ownPath() {
-          return signed() && id.matches('^'+uid()+'_(live|profile|chat_[a-f0-9-]{36}|pin_[0-9]{1,19}|(site|sector)_[a-f0-9-]{36})$');
+          return signed() && id.matches('^'+uid()+'_(live|profile|(chat|sos|sos_state)_[a-f0-9-]{36}|pin_[0-9]{1,19}|(site|sector)_[a-f0-9-]{36})$');
         }
         function validCode(d) {
           return !(d.kind in ['site','sector']) || (
@@ -72,38 +119,41 @@ service cloud.firestore {
         }
         function valid() {
           let d = request.resource.data;
-          return member(room) && !removed(room,'entries',id)
-            && d.keys().hasOnly(['owner','kind','body','time','updated','expires','active','entityKey','updated_at_ms','updatedBy'])
+          return enrolled(room) && open(getAfter(root(room)).data) && !removed(room,'entries',id)
+            && d.keys().hasOnly(['owner','kind','body','time','updated','expires','active','entityKey','updated_at_ms','updatedBy','revision','baseRevision','updatedAtServer','deviceTime','conflictState'])
             && d.get('updated_at_ms',d.time) == d.time && d.get('updatedBy',uid()) == uid()
             && d.get('active',true) is bool && (d.get('active',true) || d.kind in ['live','profile'])
-            && d.kind in ['profile','live','chat','pin','site','sector'] && validCode(d)
+            && d.kind in ['profile','live','chat','sos','sos_state','pin','site','sector'] && validCode(d) && versioned(d)
             && id.matches('^'+d.owner+'_'+d.kind+'(_[0-9a-f-]+)?$')
             && d.body is string && d.body.size() > 0 && d.body.size() <= 20000
-            && d.time is int && d.time > 0 && d.time <= request.time.toMillis() + 300000
+            && d.time is int && d.time > 0 && (d.kind in ['sector','site'] || d.time <= request.time.toMillis() + 300000)
             && (d.kind != 'live' || (d.time >= request.time.toMillis()-30000 && d.time <= request.time.toMillis()+5000))
             && d.updated == request.time && (
-              get(root(room)).data.get('mode','REAL') != 'DRILL'
-                ? d.expires == null : d.expires == get(root(room)).data.expires);
+              getAfter(root(room)).data.get('mode','REAL') != 'DRILL'
+                ? d.expires == null : d.expires == getAfter(root(room)).data.expires);
         }
         allow get, list: if member(room) || command(room);
         function authorWrite() {
-          return ownPath() && request.resource.data.owner == uid();
+          return ownPath() && request.resource.data.owner == uid() && writer(room);
         }
         function commandEdit() {
           let d = request.resource.data;
           return d.kind in ['sector','site'] && command(room)
-            && d.updatedBy == uid() && d.updated_at_ms == d.time && d.time > resource.data.time
+            && d.updatedBy == uid() && d.updated_at_ms == d.time
             && d.entityKey == resource.data.entityKey && d.active == true;
         }
-        allow create: if authorWrite() && valid();
-        allow update: if (authorWrite() || commandEdit()) && valid()
+        allow create: if authorWrite() && valid()
+          && (request.resource.data.kind != "sos_state" || command(room));
+        allow update: if !(resource.data.kind in ["sos","sos_state"]) && (authorWrite() || commandEdit()) && valid()
           && resource.data.owner == request.resource.data.owner && resource.data.kind == request.resource.data.kind
           && (!('entityKey' in resource.data) || resource.data.entityKey==request.resource.data.entityKey);
         // BASE, CLUE, HAZARD and OTHER use the same immutable owner_pin_number ID.
         // Check the path even on an idempotent retry after the document is gone.
         function pointEntry() { return id.matches('^.+_pin_[0-9]{1,19}$'); }
         function authorizedRemoval() {
-          return command(room) && (gone(room) || removed(room,'entries',id));
+          return deleting(room) && (gone(room) || (removed(room,'entries',id)
+            && (resource == null || !(resource.data.kind in ['sector','site'])
+              || get(/databases/$(database)/documents/room_deletions/$(room)/codes/$(resource.data.entityKey)).data.deletedAtMs > 0)));
         }
         allow delete: if pointEntry() && authorizedRemoval();
         allow delete: if !pointEntry() && authorizedRemoval();

@@ -47,9 +47,104 @@ fn pt(tag: &str, d: &Value, ts: i64, label: &str) -> String {
         String::new()
     }
 }
-pub fn render(c: &Connection, h: &str, format: &str) -> Result<String> {
-    let mut q=c.prepare(&format!("{SELECT} WHERE e.room=? AND NOT EXISTS(SELECT 1 FROM audit WHERE event=e.seq AND action='DELETE') ORDER BY e.ts,e.seq"))?;
-    let events = q.query_map([h], Event::row)?;
+pub struct Prepared {
+    pub summary: String,
+    pub body: String,
+}
+
+fn current(events: Vec<Event>) -> Vec<Event> {
+    let mut heads = std::collections::BTreeMap::<String,Event>::new();
+    for mut e in events {
+        let key = match e.kind.as_str() {
+            "OFF" => {
+                heads.remove(&format!("LOC:{}",e.sender));
+                heads.remove(&format!("PROFILE:{}",e.sender));
+                continue;
+            }
+            "LOC" | "RADIO" => {
+                if coord(&e.data).is_none() { continue; }
+                let fix = e.data["positionTime"].as_i64().unwrap_or(e.ts);
+                let k = format!("{}:{}",e.kind,e.sender);
+                if fix <= 0 || heads.get(&k).is_some_and(|old| old.ts > fix) { continue; }
+                e.ts = fix;
+                k
+            }
+            "PROFILE" => format!("PROFILE:{}",e.sender),
+            "POLY" => format!("POLY:{}",e.data["name"]),
+            "SEC" => {
+                let k = format!("SEC:{}",e.data["code"]);
+                if e.source=="MESH" || e.data["_field"]["kind"]=="chat" ||
+                    ["living","deceased","hazardsMask"].iter().any(|f| !e.data[*f].is_u64()) {
+                    let mut merged = heads.remove(&k).unwrap_or_else(|| {
+                        let mut first=e.clone();
+                        first.data=serde_json::json!({"code":e.data["code"]});
+                        first
+                    });
+                    for field in ["lat","lon","asr","triage","status"] {
+                        if !e.data[field].is_null() { merged.data[field]=e.data[field].clone(); }
+                    }
+                    merged.ts=e.ts;
+                    e=merged;
+                }
+                k
+            }
+            "PIN" => format!("PIN:{}",crate::sync::master::identity(&e).map_or(&*e.packet,|(_,id)|id)),
+            "LAYER" => format!("LAYER:{}:{}",e.author,e.data["id"].as_str().unwrap_or(&e.packet)),
+            "SOS" => format!("SOS:{}",e.id),
+            _ => continue,
+        };
+        heads.insert(key,e);
+    }
+    let mut rows:Vec<_>=heads.into_values().collect();
+    rows.sort_by_key(|e|(e.ts,e.id));
+    rows
+}
+
+pub fn render(c:&Connection,h:&str,format:&str)->Result<String>{
+    Ok(prepare(c,h,format,false)?.body)
+}
+
+pub fn prepare(c:&Connection,h:&str,format:&str,history:bool)->Result<Prepared>{
+    let tx=c.unchecked_transaction()?;
+    let r=room(&tx)?;
+    anyhow::ensure!(!h.is_empty() && r.hash==h,"Oda değişti");
+    let mut events=tx.prepare(&format!("{SELECT} WHERE e.room=? AND (? OR NOT EXISTS(
+        SELECT 1 FROM audit a WHERE a.room=e.room AND a.event=e.seq
+        AND (a.action='DELETE' OR (e.kind='SOS' AND a.action='CLOSED')))) ORDER BY e.ts,e.seq"))?
+        .query_map(rusqlite::params![h,history],Event::row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if !history {
+        events=current(events);
+        if format=="gpx" {
+            events.retain(|e|coord(&e.data).is_some() || e.data["points"].as_array().is_some_and(|p|p.len()>2));
+        }
+    }
+    let count=|kind:&str| events.iter().filter(|e|e.kind==kind).count();
+    let mut summary=format!("{} • {}\n{} kayıt • {} sektör • {} çalışma alanı • {} nokta • {} GPS konumu",
+        r.code, if history {"Tüm denetim geçmişi"} else {"Güncel görünüm"},
+        events.len(),count("POLY"),count("SEC"),count("PIN"),
+        events.iter().filter(|e|matches!(e.kind.as_str(),"LOC"|"RADIO") && coord(&e.data).is_some()).count());
+    if history {
+        let start=events.len();
+        for item in tx.prepare("SELECT ts,action,event,actor,reason FROM audit WHERE room=? ORDER BY seq")?
+            .query_map([h],|row|Ok(Event::new(&row.get::<_,String>(3)?,"","AUDIT",row.get(0)?,"LOCAL",
+                serde_json::json!({"action":row.get::<_,String>(1)?,"event":row.get::<_,i64>(2)?,"reason":row.get::<_,String>(4)?}))))? {
+            events.push(item?);
+        }
+        if tx.table_exists(None,"deletion_audit_log")? {
+            let rows:Vec<Value>=serde_json::from_slice(&crate::sync::audit::export(&tx,h,"json")?)?;
+            for data in rows {
+                events.push(Event::new("desktop_command","","DELETE_AUDIT",data["created_at_ms"].as_i64().unwrap_or(0),"LOCAL",data));
+            }
+        }
+        write!(summary," • {} denetim kaydı",events.len()-start)?;
+        events.sort_by_key(|e|(e.ts,e.id));
+    }
+    tx.commit()?;
+    let body=encode(events,h,format,history)?;
+    Ok(Prepared{summary,body})
+}
+
+fn encode(events: Vec<Event>, h:&str, format:&str,history:bool)->Result<String>{
     let mut tracks = std::collections::BTreeMap::<String, Vec<Event>>::new();
     let mut out=match format{
  "csv"=>"\u{feff}UTC,Kaynak,Kimlik,Tür,Kod,ASR,Triyaj,Durum,Enlem,Boylam,İçerik\r\n".into(),
@@ -58,8 +153,12 @@ pub fn render(c: &Connection, h: &str, format: &str) -> Result<String> {
  "kml"=>"<?xml version='1.0'?><kml xmlns='http://www.opengis.net/kml/2.2'><Document>".into(),
  _=>bail!("Bilinmeyen biçim")};
     let mut routes = String::new();
-    for event in events {
-        let e = event?;
+    if history && matches!(format,"gpx"|"kml") {
+        let log=xml(&serde_json::to_string(&events)?);
+        if format=="gpx" { write!(out,"<metadata><desc>{log}</desc></metadata>")?; }
+        else { write!(out,"<description>{log}</description>")?; }
+    }
+    for e in events {
         let d = &e.data;
         let val = |k: &str| {
             if d[k].is_null() {
@@ -79,6 +178,10 @@ pub fn render(c: &Connection, h: &str, format: &str) -> Result<String> {
             val("status"),
             val("text")
         );
+        let label = if e.kind=="SEC" {
+            let count=|k:&str| d[k].as_u64().map_or_else(||"?".into(),|v|v.to_string());
+            format!("{label} • L {} • D {} • Beklenen {} • Risk maskesi {}",count("living"),count("deceased"),count("trapped"),count("hazardsMask"))
+        } else {label};
         match format {
             "csv" => {
                 out.push_str(
@@ -152,7 +255,12 @@ pub fn render(c: &Connection, h: &str, format: &str) -> Result<String> {
     }
     out += &routes;
     for (name, rows) in tracks {
-        if format == "gpx" {
+        if format == "kml" && rows.len()==1 {
+            let d=&rows[0].data;
+            if let Some((a,b))=coord(d) {
+                write!(out,"<Placemark><name>{}</name><Point><coordinates>{b},{a}</coordinates></Point></Placemark>",xml(&name))?;
+            }
+        } else if format == "gpx" {
             write!(out, "<trk><name>{}</name><trkseg>", xml(&name))?;
             for e in rows {
                 out += &pt("trkpt", &e.data, e.ts, &name)
@@ -173,22 +281,7 @@ pub fn render(c: &Connection, h: &str, format: &str) -> Result<String> {
         }
     }
     if format == "html" {
-        out += "</tbody></table><h2>Denetim geçmişi</h2>";
-        let mut q =
-            c.prepare("SELECT ts,action,event,actor,reason FROM audit WHERE room=? ORDER BY seq")?;
-        for row in q.query_map([h], |r| {
-            Ok(format!(
-                "{} {} #{} {} {}",
-                iso(r.get(0)?),
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?
-            ))
-        })? {
-            write!(out, "<p>{}</p>", xml(&row?))?
-        }
-        out += "</html>"
+        out += "</tbody></table></html>"
     } else if format == "gpx" {
         out += "</gpx>"
     } else if format == "kml" {

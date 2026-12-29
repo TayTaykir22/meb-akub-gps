@@ -83,6 +83,8 @@ pub fn encode(w: &Wire) -> Result<Vec<u8>> {
             coords(v)?,
             f("status")?
         ),
+        "SACK" => format!("{}|{}", f("sosId")?,f("phase")?),
+        "SOS" if v.get("sosId").is_some() => format!("{}|{}|{}|{}|{}",f("name")?,f("role")?,coords(v)?,f("text")?,f("sosId")?),
         "SOS" => format!(
             "{}|{}|{}|{}",
             f("name")?,
@@ -129,6 +131,8 @@ pub fn decode(buf: &[u8]) -> Result<Wire> {
     };
     let data = match (p[1], p.len()) {
         ("MSG", 6) => json!({"text":p[5]}),
+        ("SACK",7) if hex(p[5],16) && matches!(p[6],"ACKED_BY_CMD"|"IN_PROGRESS"|"CLOSED") => json!({"sosId":p[5],"phase":p[6]}),
+        ("SOS",11) if hex(p[10],16) => json!({"name":p[5],"role":p[6],"lat":coord(7)?,"lon":coord(8)?,"text":p[9],"sosId":p[10]}),
         ("SOS", 10) => json!({"name":p[5],"role":p[6],"lat":coord(7)?,"lon":coord(8)?,"text":p[9]}),
         ("LOC", 13) => {
             let alt = opt(9)?;
@@ -152,7 +156,7 @@ pub fn decode(buf: &[u8]) -> Result<Wire> {
         }
         _ => bail!("Paket biçimi geçersiz"),
     };
-    if p[1] != "MSG" {
+    if !matches!(p[1],"MSG"|"SACK") {
         point(&data)?;
     }
     Ok(Wire {
@@ -175,6 +179,8 @@ mod tests {
                 json!({"name":"Ada","role":"Sağlık","lat":41.1,"lon":26.0,"alt":-3,"battery":90,"mode":"D","status":"Hazır"}),
             ),
             ("MSG", json!({"text":"Dönüş"})),
+            ("SOS",json!({"name":"Ali","role":"Arama","lat":41.0,"lon":26.0,"text":"Acil","sosId":"abcdef0123456789"})),
+            ("SACK",json!({"sosId":"abcdef0123456789","phase":"ACKED_BY_CMD"})),
             (
                 "SOS",
                 json!({"name":"Ada","role":"A","lat":1.0,"lon":-2.0,"text":"Yardım"}),

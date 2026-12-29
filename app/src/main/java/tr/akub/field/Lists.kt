@@ -37,6 +37,15 @@ fun Records(
     ) {
         item {
             Title("Sektörler ve izler")
+            entries.filter { it.row.kind=="sec" }.forEach { entry ->
+                val sec=entry.packet.sec!!
+                Block {
+                    Label(sec.code+" • Kısmi LoRa • "+stamp(entry.row.time))
+                    Text("ASR-"+sec.asr+" • "+sec.triage+" • "+sec.state.label)
+                    Label("Riskler ? • L ? • D ? • Beklenen ?")
+                    Alt(dd(sec.point)) { vm.lock(sec.pin()) }
+                }
+            }
             Label("Kayıtları yalnızca komuta merkezi silebilir.")
             Actions {
                 Btn("Arama Alanı Çiz") { vm.startDrawing() }
@@ -83,7 +92,7 @@ fun Records(
             if (p.stage != null) {
                 items(sites.filter { it.sector == p.uid }, key = { "site_" + it.id }) { site ->
                     Block {
-                        Stamp(site)
+                        Stamp(site,entries.find { it.packet.site?.id==site.id }?.row)
                         Label(dd(site.point))
                         Actions {
                             Btn("Hedef") {
@@ -105,7 +114,7 @@ fun Records(
             val site = item.packet.site
             val sector = item.packet.sector
             Block {
-                if (site != null) Stamp(site) else Title("Sektör " + sector?.path?.name)
+                if (site != null) Stamp(site,item.row) else Title("Sektör " + sector?.path?.name)
                 Label(item.packet.profile.name)
                 Actions {
                     Btn("Harita") {
@@ -122,7 +131,7 @@ fun Records(
         item { Title("İşaretleyiciler • ${d.pins.size}") }
         items(d.pins, key = { it.id }) { pin ->
             Block {
-                Label(pin.kind.label, Color(pin.kind.color))
+                Row(verticalAlignment=Alignment.CenterVertically) { PointIcon(pin.kind); Label(pin.kind.label, Color(pin.kind.color)) }
                 Title(pin.name)
                 Text(dd(pin.point))
                 Label(stamp(pin.point.time) + " • " + (pin.point.h?.let { it.f() + " m" } ?: "—"))
@@ -240,17 +249,34 @@ fun Team(vm: FieldModel, reports: List<Report>, fix: Fix?) {
 
 @Composable
 fun Files(vm: FieldModel) {
+    val room by vm.sync.room.collectAsStateWithLifecycle()
+    var history by rememberSaveable(room) { mutableStateOf(false) }
+    var format by rememberSaveable { mutableStateOf("gpx") }
+    LaunchedEffect(room) { if (vm.exportPreview?.room != room) vm.exportPreview = null }
     val map = rememberLauncherForActivityResult(OpenDocument()) { it?.let { vm.file(it, "map") } }
     val input =
         rememberLauncherForActivityResult(OpenDocument()) { it?.let { vm.file(it, "import") } }
     val gpx =
         rememberLauncherForActivityResult(CreateDocument("application/gpx+xml")) {
-            it?.let { vm.file(it, "gpx") }
+            vm.finishExport(it, "gpx")
         }
     val kml =
         rememberLauncherForActivityResult(CreateDocument("application/vnd.google-earth.kml+xml")) {
-            it?.let { vm.file(it, "kml") }
+            vm.finishExport(it, "kml")
         }
+    vm.exportPreview?.takeIf { it.room == room }?.let { preview ->
+        AlertDialog(
+            onDismissRequest = { vm.exportPreview = null },
+            title = { Text(preview.code + " • " + format.uppercase()) },
+            text = { Text((if (preview.audit == null) "Güncel görünüm" else "Cihazdaki tüm denetim geçmişi") + "\n" + preview.counts) },
+            confirmButton = { TextButton(onClick = {
+                vm.approveExport()
+                val name = preview.code + "-" + System.currentTimeMillis() + "." + format
+                if (format == "gpx") gpx.launch(name) else kml.launch(name)
+            }) { Text("Kaydet") } },
+            dismissButton = { TextButton(onClick = { vm.exportPreview = null }) { Text("İptal") } }
+        )
+    }
     Page {
         Title("Harita ve veri")
         Block {
@@ -281,8 +307,14 @@ fun Files(vm: FieldModel) {
             Label(
                 "İşaretler, izler ve alanlar aktarılır. Personel günlüğü ayrı tutulur. Dosyaları yalnızca yetkili kişilerle paylaşın."
             )
-            Btn("GPX Dışa Aktar", !vm.busy) { gpx.launch("AKUB-${System.currentTimeMillis()}.gpx") }
-            Btn("KML Dışa Aktar", !vm.busy) { kml.launch("AKUB-${System.currentTimeMillis()}.kml") }
+            if (room.isBlank()) Label("Dışa aktarmak için bir oda seçin", Amber)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Cihazdaki tüm denetim geçmişi", Modifier.weight(1f))
+                Switch(history, { history = it })
+            }
+            Label(if (history) "Saklanan oda kayıtları, silme işaretleri ve çakışmalar dosya açıklamasına eklenir." else "Güncel görünüm • Yalnızca seçili oda")
+            Btn("GPX Dışa Aktar", !vm.busy && room.isNotBlank()) { format = "gpx"; vm.prepareExport(history) }
+            Btn("KML Dışa Aktar", !vm.busy && room.isNotBlank()) { format = "kml"; vm.prepareExport(history) }
             Alt("GPX / KML içe aktar") { input.launch(arrayOf("*/*")) }
             Label(
                 "İçe aktarma kayıt ekler. Aynı dosyayı tekrar seçmek kopya oluşturur. En fazla 16 MiB."

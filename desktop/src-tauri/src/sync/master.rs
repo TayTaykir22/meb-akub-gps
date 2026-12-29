@@ -15,18 +15,70 @@ impl Drop for StagedFile {
         }
     }
 }
-fn snapshot_file(hub: &Hub) -> Result<PathBuf> {
+#[cfg(windows)]
+fn available(dir: &std::path::Path) -> Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<_> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0;
+    // NUL-terminated path and writable output live through the call.
+    if unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+        path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()
+    ) } == 0 { return Err(std::io::Error::last_os_error().into()); }
+    Ok(free)
+}
+#[cfg(unix)]
+fn available(dir: &std::path::Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
+    let mut stats = std::mem::MaybeUninit::uninit();
+    // statvfs initializes the output only on success.
+    if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+fn check_space(free: u64, bytes: u64) -> Result<()> {
+    ensure!(free >= bytes.saturating_add(128 << 20), "Yedek için yeterli disk alanı yok");
+    Ok(())
+}
+
+// Only prune our own completed drill-only snapshots. Preserve manual, legacy,
+// mixed-operation and unsynced evidence even when running low on space.
+fn retain_backups(c: &Connection, dir: &std::path::Path) -> Result<()> {
+    let mut q = c.prepare("SELECT backup, max(deleted_at_ms) FROM sync_deletions
+        WHERE backup LIKE '%akub-drill-auto-%' GROUP BY backup HAVING min(status='synced')=1
+        ORDER BY max(deleted_at_ms) DESC, backup DESC LIMIT -1 OFFSET 10")?;
+    let mut rows = q.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_,i64>(1)? >= now() - 30 * 86400000 { continue; }
+        let path = PathBuf::from(row.get::<_,String>(0)?);
+        if path.parent() != Some(dir) || !path.file_name().and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("akub-drill-auto-") && n.ends_with(".sqlite")) { continue; }
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => fs::remove_file(path)?,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => (),
+        }
+    }
+    Ok(())
+}
+fn snapshot_file(hub: &Hub, automatic: bool) -> Result<PathBuf> {
     let dir = hub.0.parent().context("Veri klasörü yok")?.join("backups");
     fs::create_dir_all(&dir)?;
+    let source = Connection::open_with_flags(&hub.0, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let bytes = source.query_row("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", [], |r| r.get(0))?;
+    check_space(available(&dir)?, bytes)?;
+    let drill = automatic && source.query_row("SELECT NOT EXISTS(SELECT 1 FROM rooms WHERE mode='REAL')", [], |r| r.get::<_,bool>(0))?;
     let name = format!(
-        "akub-{}-{}",
+        "akub-{}{}-{}",
+        if drill { "drill-auto-" } else { "" },
         chrono::Utc::now().format("%Y%m%d-%H%M%S"),
         Uuid::new_v4()
     );
     let temp = dir.join(format!("{name}.part"));
     let path = dir.join(format!("{name}.sqlite"));
     let mut staged = StagedFile(Some(temp.clone()));
-    let source = Connection::open_with_flags(&hub.0, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     source.execute("VACUUM INTO ?1", [temp.to_str().context("Yol hatası")?])?;
     let check = Connection::open_with_flags(&temp, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     ensure!(
@@ -39,6 +91,7 @@ fn snapshot_file(hub: &Hub) -> Result<PathBuf> {
         .write(true)
         .open(&temp)?
         .sync_all()?;
+    check_space(available(&dir)?, 0)?;
     fs::rename(temp, &path)?;
     staged.0 = None;
     Ok(path)
@@ -46,9 +99,9 @@ fn snapshot_file(hub: &Hub) -> Result<PathBuf> {
 pub fn backup_and_sync(hub: &Hub) -> Result<String> {
     let mut c = hub.connect()?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let file = snapshot_file(hub)?;
+    let file = snapshot_file(hub, false)?;
     tx.execute(
-        "UPDATE sync_deletions SET next_retry_ms=0 WHERE status!='synced'",
+        "UPDATE sync_deletions SET next_retry_ms=0 WHERE status!='synced' AND next_retry_ms!=9223372036854775807",
         [],
     )?;
     tx.execute(
@@ -154,6 +207,12 @@ fn queue(
             }
         }
     }
+    if matches!(kind,"sector"|"worksite") {
+        ensure!(docs.len() <= 1, "Kod çakışması • Silme durduruldu");
+        let pk = if kind=="sector" {"uid"} else {"id"};
+        let local: BTreeSet<_> = rows.iter().filter_map(|e|e.data[pk].as_str()).collect();
+        ensure!(local.len()<=1 && docs.iter().all(|doc| local.iter().all(|id| doc.ends_with(&format!("_{id}")))), "Kimlik çakışması");
+    }
     let root = format!("rooms/{h}");
     let path = if kind == "room" {
         root
@@ -224,6 +283,9 @@ pub fn delete(
         )?,
         "Oda bulunamadı"
     );
+    let until = tx.query_row("SELECT mode,expires FROM rooms WHERE hash=?", [h],
+        |row| Ok(deadline(&row.get::<_,String>(0)?, row.get(1)?)))?;
+    ensure!(until > now(), "Arşiv salt okunur");
     let mut ids = BTreeSet::from([id.to_owned()]);
     if kind == "member" {
         let mut q =
@@ -254,7 +316,7 @@ pub fn delete(
         }
         ensure!(groups.contains_key(id), "Kayıt bulunamadı");
     }
-    let file = snapshot_file(hub)
+    let file = snapshot_file(hub, true)
         .context("Yedek alınamadı. Silme iptal edildi.")?
         .to_string_lossy()
         .into_owned();
@@ -302,6 +364,9 @@ pub fn delete(
     }
     tx.commit()?;
     staged.0 = None;
+    if let Some(dir) = std::path::Path::new(&file).parent() {
+        if let Err(err) = retain_backups(&c, dir) { eprintln!("Yedek bakımı başarısız: {err}"); }
+    }
     Ok(file)
 }
 pub fn summary(c: &Connection) -> Result<Value> {
@@ -314,4 +379,27 @@ pub fn summary(c: &Connection) -> Result<Value> {
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"pending":n,"failed":failed,"revision":rev,"uid":get(c,"cloudUid")?,"rooms":hashes}))
+}
+
+#[test]
+fn retention_preserves_recent_pending_and_manual_backups() -> Result<()> {
+    assert!(check_space(128 << 20, 1).is_err());
+    let dir = std::env::temp_dir().join(Uuid::new_v4().to_string());
+    fs::create_dir(&dir)?;
+    let c = Connection::open_in_memory()?;
+    c.execute_batch("CREATE TABLE sync_deletions(backup,deleted_at_ms,status)")?;
+    for i in 0..14 {
+        let file = dir.join(format!("akub-drill-auto-{i}.sqlite"));
+        fs::write(&file, [])?;
+        c.execute("INSERT INTO sync_deletions VALUES(?,?,?)",
+            params![file.to_str(),if i == 13 {now()} else {i},if i == 0 {"pending"} else {"synced"}])?;
+    }
+    fs::write(dir.join("akub-manual.sqlite"), [])?;
+    retain_backups(&c,&dir)?;
+    assert!(dir.join("akub-manual.sqlite").exists());
+    for i in 0..14 {
+        assert_eq!(dir.join(format!("akub-drill-auto-{i}.sqlite")).exists(), i == 0 || i >= 4);
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }

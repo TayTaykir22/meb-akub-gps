@@ -229,11 +229,13 @@ try {
   const trash = page.locator(".delete-control button");
   const dialog = page.getByRole("dialog");
   await page.getByText("Kayıtlı odalar (2)").waitFor();
+  assert.equal(await page.getByText("Saha hazırlık kontrolü").count(),1);
   assert.ok(await trash.isDisabled());
   await saved.selectOption("b".repeat(64));
   await mode.selectOption("DRILL");
   await trash.click();
-  await dialog.getByText("Gerçek Operasyon").waitFor();
+  await dialog.getByText("Gerçek Operasyon",{exact:true}).waitFor();
+  await dialog.getByText(/Gerçek saha kaydı/).waitFor();
   assert.ok(await dialog.locator(".danger").isDisabled());
   await dialog.getByText("Vazgeç").click();
   await saved.selectOption("d".repeat(64));
@@ -273,6 +275,8 @@ try {
   await mode.selectOption("DRILL");
   await page.locator("form .primary").click();
   await page.getByText("Hibrit Canlı").waitFor();
+  assert.match(await page.locator(".person-toggle").first().innerText(),/SOS/);
+  assert.match(await page.locator(".confirmed").innerText(),/Son Firebase onayı/);
   const ada = page.getByRole("button", { name: "Ada", exact: true });
   assert.equal(await page.locator(".person-details").count(), 0);
   await ada.click();
@@ -290,6 +294,10 @@ try {
   assert.equal(await page.locator(".mapdot.hybrid").count(), 1);
   assert.equal(await page.locator(".mapdot.sos").count(), 1);
   if (process.env.SCREEN) await page.screenshot({ path: "../build/desk.png" });
+  await page.getByLabel("Harita kaynağı").selectOption("osm");
+  await page.evaluate(()=>window.dispatchEvent(new Event("offline")));
+  await page.waitForFunction(()=>document.querySelector('[aria-label="Harita kaynağı"]').value==="local");
+  assert.equal(await page.locator(".point-key svg").count(),4);
   await page.getByText("Alarmı Onayla").click();
   await page.locator(".alarm").waitFor({ state: "hidden" });
   await page.locator(".compose input").fill("Kontrol");
@@ -303,10 +311,16 @@ try {
   await page.getByText("@Ada Rapor").waitFor();
   await ada.click();
   await button("Sektör").click();
+  await button("Nokta ekle").click();
+  assert.ok(await button("Noktayı kaydet").isDisabled());
+  assert.equal(await page.getByLabel("Nokta türü").locator("option").count(),4);
+  await button("Nokta ekle").click();
   for (const [i, kind] of ["BASE","CLUE","HAZARD","OTHER"].entries()) {
     const row = page.locator(".right article").filter({hasText:"Test-"+kind});
     await row.getByText("Haritada Odakla").click();
     const pin = page.locator('.leaflet-marker-icon[title*="Test-'+kind+'"]');
+    assert.equal(await pin.locator('[data-category="'+kind+'"] svg').count(),1);
+    assert.equal(await row.locator("svg.point-symbol").count(),1);
     await pin.click();
     const popup = page.locator(".point-popup");
     await popup.getByText(/Test-/).waitFor();
@@ -324,6 +338,7 @@ try {
   console.log("Point popup, cancellation, sidebar and IPC identifiers passed");
   await page.locator(".site-row").filter({ hasText: "A-1" }).click();
   await page.locator(".stamp.complete").waitFor();
+  await page.locator(".inspection").getByText(/Kaynak •/).waitFor();
   const style = (node, key, pseudo = null) =>
     node.evaluate((el, [k, p]) => getComputedStyle(el, p)[k], [key, pseudo]);
   assert.equal(await style(page.locator(".stamp"), "height", "::after"), "4px");
@@ -344,6 +359,7 @@ try {
     "?",
   );
   assert.equal(await page.locator(".inspection .icon").count(), 1);
+  assert.equal(await page.locator(".inspection .edit-record").count(), 0);
   await button("Sektör B").click();
   assert.equal(await page.locator(".site-row").count(), 19);
   await page.locator(".site-row").first().click();
@@ -386,9 +402,12 @@ try {
       m.left === 280 &&
       m.right === 620 &&
       m.top >= rect(".command-bar").bottom &&
+      (rect(".point-key").left >= rect(".leaflet-control-zoom").right ||
+       rect(".point-key").top >= rect(".leaflet-control-zoom").bottom) &&
       [
         ".drawing",
         ".mapbuttons",
+        ".point-key",
         ".tools",
         ".leaflet-control-zoom",
         ".canvas",
