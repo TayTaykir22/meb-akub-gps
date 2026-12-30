@@ -346,14 +346,6 @@ abstract class CoordinationDao {
     @Query("SELECT * FROM Worksite WHERE sector=:sector")
     abstract suspend fun linked(sector: String): List<Worksite>
 
-    @Query("DELETE FROM Worksite WHERE id=:id AND sector=:sector AND creatorUid=:uid")
-    abstract suspend fun removeSite(id: String, sector: String, uid: String): Int
-
-    @Query(
-        "DELETE FROM Path WHERE uid=:id AND roomId=:room AND creatorUid=:uid AND stage IS NOT NULL"
-    )
-    abstract suspend fun removeSector(id: String, room: String, uid: String): Int
-
     @Query("SELECT * FROM Entry WHERE room=:room AND kind IN ('site','sector')")
     abstract suspend fun records(room: String): List<Entry>
 

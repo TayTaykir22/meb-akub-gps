@@ -13,13 +13,10 @@
     "@tauri-apps/api": "^2",
     "@tmcw/togeojson": "^7",
     "@turf/area": "^7",
-    "@types/utm": "^1.1.4",
     "leaflet": "^1.9.4",
     "lucide-react": "^0.545.0",
-    "mgrs": "^2.1.0",
     "react": "^19",
-    "react-dom": "^19",
-    "utm": "^1.1.1"
+    "react-dom": "^19"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
