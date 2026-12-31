@@ -165,11 +165,10 @@ fun FieldMap(
     val full = vm.fullMap
     val plan = vm.trip
     val direct = plan?.phase == RoutePhase.DIRECT
-    val routePoints =
-        remember(plan, if (direct) fix?.p else null, if (direct) selected?.point else null) {
-            plan?.road?.points
-                ?: if (direct && fix != null && selected != null) directLine(fix.p, selected.point)
-                else emptyList()
+    val routePoints = if (plan?.road != null) vm.remainingRoad else
+        remember(direct, fix?.p, selected?.point) {
+            if (direct && fix != null && selected != null) directLine(fix.p, selected.point)
+            else emptyList()
         }
     // Update the route independently of the expensive marker and polygon rebuilds.
     val strokes =
@@ -377,6 +376,35 @@ fun FieldMap(
         overlays.add(here)
         map.invalidate()
     }
+    val cursor = remember(map) {
+        val size = (36 * c.resources.displayMetrics.density).toInt()
+        val image = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(image)
+        canvas.scale(size / 36f, size / 36f)
+        val path = android.graphics.Path().apply {
+            moveTo(18f, 3f); lineTo(31f, 31f); lineTo(18f, 25f); lineTo(5f, 31f); close()
+        }
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.color = -1
+        paint.strokeWidth = 3f
+        paint.strokeJoin = android.graphics.Paint.Join.ROUND
+        paint.style = android.graphics.Paint.Style.FILL_AND_STROKE
+        canvas.drawPath(path, paint)
+        paint.color = 0xff0063bc.toInt()
+        paint.style = android.graphics.Paint.Style.FILL
+        canvas.drawPath(path, paint)
+        android.graphics.drawable.BitmapDrawable(c.resources, image)
+    }
+    val dot = remember(here) { here.icon }
+    val navigating = plan != null
+    val direction = if (navigating) fix?.bearing?.takeIf { (fix.speed ?: 0.0) > 2.0 }
+        ?: heading ?: fix?.bearing ?: 0.0 else 0.0
+    LaunchedEffect(map, navigating, direction) {
+        here.icon = if (navigating) cursor else dot
+        here.setFlat(navigating)
+        here.rotation = -direction.toFloat()
+        map.invalidate()
+    }
     LaunchedEffect(map, fix) {
         if (autoCenter && fix != null && !vm.drawing) {
             autoCenter = false
@@ -498,7 +526,6 @@ fun FieldMap(
                     vm,
                     selected,
                     fix,
-                    heading,
                     Modifier.align(Alignment.BottomCenter)
                         .then(safe)
                         .padding(start = 10.dp, end = 68.dp, bottom = 32.dp)

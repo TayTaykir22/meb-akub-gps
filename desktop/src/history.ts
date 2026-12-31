@@ -23,8 +23,8 @@ export function compactHistory(
     for (const [key, value] of Object.entries(e.data))
       if ((key === 'temp' && value === null) || (value != null && typeof value !== "object")) fields.set(prefix + "field:" + key, e);
     if (point(e.data)) {
-      const time = (v: Entry) => v.kind === "RADIO" && Number.isFinite(v.data.positionTime)
-        ? v.data.positionTime : v.ts;
+      const time = (v: Entry) => v.data.positionTime ?? v.ts;
+      if (!Number.isFinite(time(e)) || time(e) <= 0) continue;
       const prior = fields.get(prefix + "position");
       if (!prior || time(e) >= time(prior)) fields.set(prefix + "position", e);
     }

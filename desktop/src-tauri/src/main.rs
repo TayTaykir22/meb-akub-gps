@@ -17,6 +17,27 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
     let s = |key: &str| b[key].as_str().unwrap_or_default();
     let h = s("hash");
     match op {
+        "map_trail" => {
+            ensure!(room(&c)?.hash == h, "Oda değişti");
+            let id = s("person");
+            ensure!(!id.is_empty(), "Personel seçilmedi");
+            let mut query = c.prepare(
+                "SELECT json_extract(e.data,'$.lat') AS lat, json_extract(e.data,'$.lon') AS lon
+                 FROM events e
+                 LEFT JOIN links l ON l.room=e.room AND l.node=e.sender
+                 WHERE e.room=?1 AND COALESCE(l.sender,e.sender)=?2 AND e.kind IN ('LOC','RADIO')
+                 AND NOT EXISTS (SELECT 1 FROM audit a WHERE a.room=e.room AND a.event=e.seq AND a.action='DELETE')
+                 AND lat BETWEEN -90 AND 90 AND lon BETWEEN -180 AND 180
+                 AND COALESCE(json_extract(e.data,'$.positionTime'),e.ts)>0
+                 ORDER BY COALESCE(json_extract(e.data,'$.positionTime'),e.ts),e.seq"
+            )?;
+            let mut trail = Vec::new();
+            for row in query.query_map(params![h,id], |r| Ok([r.get::<_,f64>(0)?,r.get::<_,f64>(1)?]))? {
+                let point = row?;
+                if trail.last() != Some(&point) { trail.push(point); }
+            }
+            return Ok(json!(trail));
+        }
         "snapshot" => {
             return snapshot_since(
                 &mut c,

@@ -120,6 +120,7 @@ export type Person = {
   pos?: Point;
   posTime: number;
   off?: boolean;
+  radioPosition?: boolean;
   trail: Point[];
   type: string;
   name: string;

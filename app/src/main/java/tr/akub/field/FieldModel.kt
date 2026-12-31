@@ -63,7 +63,15 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
 
     private var request: Job? = null
 
+    var remainingRoad by mutableStateOf<List<Pos>>(emptyList())
+        private set
+    private var firstSegment = 0
+    private var retryAfter = 0L
+
     private fun stopRoute() {
+        remainingRoad = emptyList()
+        firstSegment = 0
+        retryAfter = 0L
         request?.cancel()
         request = null
         trip = null
@@ -97,10 +105,27 @@ class FieldModel(application: Application) : AndroidViewModel(application) {
         } else if (route(current.end, end).meters > 30) {
             direct("Hedef yer değiştirdi • Kuş uçuşu rota gösteriliyor")
         } else if (current.phase == RoutePhase.LOADING && !online) direct(OFFLINE_ROUTE)
+        else if (origin != null && current.phase == RoutePhase.ROAD && current.road != null) {
+            val road = current.road
+            val progress = road.progress(origin, firstSegment)
+            firstSegment = (progress.next - 1).coerceIn(0, road.points.lastIndex - 1)
+            remainingRoad = progress.remaining(origin, road.points)
+            if (progress.deviation > 30.0) {
+                if (!online) return direct(OFFLINE_ROUTE)
+                val now = android.os.SystemClock.elapsedRealtime()
+                // OSRM may snap an off-road start to a road over 30 m away.
+                if (now >= retryAfter) {
+                    retryAfter = now + 15000L
+                    fetchRoad(origin, end)
+                }
+            }
+        }
     }
 
     private fun fetchRoad(start: Pos, end: Pos) {
-        val loading = trip?.copy(phase = RoutePhase.LOADING, end = end) ?: return
+        val loading = trip?.copy(phase = RoutePhase.LOADING, end = end, road = null) ?: return
+        firstSegment = 0
+        remainingRoad = emptyList()
         trip = loading
         request =
             scope.launch {

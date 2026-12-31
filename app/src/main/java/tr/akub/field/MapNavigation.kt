@@ -11,7 +11,6 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -193,7 +192,7 @@ fun MapControls(vm: FieldModel, onCenter: () -> Unit) {
 }
 
 @Composable
-fun RoutePill(vm: FieldModel, pin: Pin, fix: Fix?, heading: Double?, modifier: Modifier) {
+fun RoutePill(vm: FieldModel, pin: Pin, fix: Fix?, modifier: Modifier) {
     val plan = vm.trip
     val c = LocalContext.current
     val r = remember(pin.point, fix) { fix?.let { route(it.p, pin.point) } }
@@ -205,13 +204,6 @@ fun RoutePill(vm: FieldModel, pin: Pin, fix: Fix?, heading: Double?, modifier: M
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (heading != null && r != null && r.meters >= 1)
-                    Text(
-                        "➤",
-                        Modifier.rotate((r.bearing - heading - 90).toFloat()).padding(end = 4.dp),
-                        fontSize = 26.sp,
-                        color = Amber,
-                    )
                 Column(Modifier.weight(1f)) {
                     Text(
                         pin.name,

@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RoutingTest {
+    @Test fun trimAgainstSegmentAndDetectDeviation() {
+        val points = listOf(Pos(0.0, 0.0), Pos(0.0, 0.01), Pos(0.0, 0.02))
+        val road = Road(points, 2224.0, 100.0)
+        val p = Pos(0.00026, 0.015)
+        val progress = road.progress(p)
+        assertTrue(progress.deviation < 30)
+        assertEquals(listOf(p, points.last()), progress.remaining(p, points))
+        assertTrue(road.progress(Pos(0.00028, 0.015)).deviation > 30)
+        assertEquals(3, road.progress(points.last()).next)
+        assertEquals(2, road.progress(points[1]).next)
+    }
+
     private val a = Pos(41.677129, 26.555715, 42.0)
     private val b = Pos(41.685, 26.565, 50.0)
 

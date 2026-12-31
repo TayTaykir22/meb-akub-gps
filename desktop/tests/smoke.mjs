@@ -63,6 +63,8 @@ try {
         sender: "12345678",
       });
     }
+    append("LOC", {name:"Ece",lat:41.002,lon:29.002});
+    Object.assign(events.at(-1), {sender:"offline",ts:t-250000});
     for (const name of ["A", "B"])
       append("POLY", {
         name,
@@ -199,6 +201,8 @@ try {
             id: (events.at(-1)?.id ?? 0) + 1,
             ts: Date.now(),
           });
+        if (op === "map_trail")
+          return [[41,29],[41.002,body.person==="offline" ? 29.002 : 29.001]];
         if (op === "snapshot")
           return active
             ? structuredClone({
@@ -277,6 +281,18 @@ try {
   await page.getByText("Hibrit Canlı").waitFor();
   assert.match(await page.locator(".person-toggle").first().innerText(),/SOS/);
   assert.match(await page.locator(".confirmed").innerText(),/Son Firebase onayı/);
+  await page.getByRole("button", {name:"İz", exact:true}).click();
+  const menu = page.locator(".trail-menu");
+  assert.equal(await menu.locator("input:checked").count(),0);
+  await menu.getByText("Ece", {exact:true}).click();
+  await menu.getByText("Ada", {exact:true}).click();
+  assert.equal(await menu.locator("input:checked").count(),2);
+  await page.locator(".leaflet-tooltip").filter({hasText:"Ece • Çevrimdışı • Son Konum"}).first().waitFor({state:"attached"});
+  const colors = await menu.locator("strong[style]").evaluateAll(nodes => nodes.map(n=>n.style.color));
+  assert.equal(new Set(colors).size,2);
+  await menu.getByText("Temizle").click();
+  assert.equal(await menu.locator("input:checked").count(),0);
+  await page.keyboard.press("Escape");
   const ada = page.getByRole("button", { name: "Ada", exact: true });
   assert.equal(await page.locator(".person-details").count(), 0);
   await ada.click();

@@ -29,6 +29,37 @@ data class Destination(
 
 data class Road(val points: List<Pos>, val meters: Double, val seconds: Double)
 
+internal data class RouteProgress(val next: Int, val deviation: Double) {
+    fun remaining(origin: Pos, points: List<Pos>) = buildList {
+        add(origin)
+        for (i in next until points.size) add(points[i])
+    }
+}
+
+// Project onto each segment in local metres, including the antimeridian.
+internal fun Road.progress(p: Pos, first: Int = 0): RouteProgress {
+    val scale = Math.toRadians(1.0) * 6371008.8
+    val east = scale * kotlin.math.cos(Math.toRadians(p.lat))
+    var best = Double.POSITIVE_INFINITY
+    var next = points.size
+    for (i in first until points.lastIndex) {
+        val a = points[i]
+        val b = points[i + 1]
+        val x = Math.IEEEremainder(a.lon - p.lon, 360.0) * east
+        val y = (a.lat - p.lat) * scale
+        val dx = Math.IEEEremainder(b.lon - a.lon, 360.0) * east
+        val dy = (b.lat - a.lat) * scale
+        val size = dx * dx + dy * dy
+        val t = if (size == 0.0) 1.0 else (-(x * dx + y * dy) / size).coerceIn(0.0, 1.0)
+        val distance = (x + t * dx) * (x + t * dx) + (y + t * dy) * (y + t * dy)
+        if (distance < best) {
+            best = distance
+            next = i + if (t == 1.0) 2 else 1
+        }
+    }
+    return RouteProgress(next, kotlin.math.sqrt(best))
+}
+
 enum class RoutePhase {
     WAITING,
     LOADING,

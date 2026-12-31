@@ -137,7 +137,7 @@ import { fuse, staleFix, latest, partialSite } from "../src/projection.ts";
 const event = (id, kind, data, source="CLOUD", sender="phone") =>
   ({id,kind,data,source,sender,ts:id*1000,packet:String(id),author:sender});
 
-test("only a position refreshes GPS; OFF removes the phone fix", () => {
+test("only a position refreshes GPS; OFF preserves the last fix without refreshing its age", () => {
   const loc = event(1,"LOC",{name:"Ali",lat:41,lon:26});
   const battery = event(200,"PROFILE",{battery:90});
   const off = event(201,"OFF",{});
@@ -146,13 +146,14 @@ test("only a position refreshes GPS; OFF removes the phone fix", () => {
   assert.equal(p.posTime,1000);
   assert.ok(staleFix(p,200000));
   const [stopped] = fuse([loc,battery,off],{});
-  assert.equal(stopped.pos,undefined);
+  assert.equal(stopped.pos.lat,41);
+  assert.equal(stopped.posTime,1000);
   assert.equal(stopped.off,true);
-  assert.equal(stopped.trail.length,0);
+  assert.equal(stopped.trail.length,1);
   const radio = event(199,"RADIO",{lat:39,lon:28,positionTime:500},"MESH","node");
   const [linked] = fuse([loc,radio,battery,off],{node:"phone"});
-  assert.equal(linked.pos.lat,39);
-  assert.equal(linked.posTime,500);
+  assert.equal(linked.pos.lat,41);
+  assert.equal(linked.posTime,1000);
   assert.ok(staleFix(linked,201000));
   const [resumed] = fuse([loc,off,event(202,"LOC",{lat:41,lon:27})],{});
   assert.equal(resumed.off,false);

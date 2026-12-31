@@ -13,7 +13,7 @@ export function staleFix(p: Pick<Person, "posTime">, now: number) {
 
 export function fuse(events: Entry[], links: Record<string, string>) {
   const members = new Map<string, Person>();
-  const radioFix = new Map<string, {pos: Point; time: number}>();
+
   for (const e of events) {
     if (!["RADIO", "LOC", "PROFILE", "OFF"].includes(e.kind)) continue;
     const radio = e.kind === "RADIO", id = links[e.sender] || e.sender;
@@ -25,10 +25,7 @@ export function fuse(events: Entry[], links: Record<string, string>) {
     if (radio) p.node = e.sender;
     if (e.kind === "OFF") {
       p.off = true;
-      const hardware = radioFix.get(id);
-      p.pos = hardware?.pos;
-      p.posTime = hardware?.time ?? 0;
-      p.trail = hardware ? [hardware.pos] : [];
+      // OFF stops live sharing. Preserve the last measured fix and its original age.
       for (const key of ["lat","lon","alt","positionTime"]) delete p.app[key];
     } else {
       const dest = radio ? p.hw : p.app;
@@ -39,8 +36,9 @@ export function fuse(events: Entry[], links: Record<string, string>) {
       const time = e.data.positionTime ?? e.ts;
       if ((radio || e.kind === "LOC") && point(e.data) && Number.isFinite(time) && time > 0) {
         if (!radio) p.off = false;
-        if (radio && time >= (radioFix.get(id)?.time ?? 0)) radioFix.set(id,{pos:e.data,time});
+
         if (time >= p.posTime) {
+          p.radioPosition = radio;
           p.pos = e.data;
           p.posTime = time;
           p.trail.push(p.pos);

@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { PointIcon } from "./PointIcon";
 import { symbol, symbols, fallbackLayer } from "./mapPolicy";
 import { pointId, pointLabel, staleFix } from "./model";
@@ -80,6 +81,38 @@ function tag(t: string) {
   el.textContent = t;
   return el;
 }
+function offline(p: Person, now: number) {
+  return staleFix(p, now) || (!!p.off && !p.radioPosition);
+}
+
+function Trail({map, hash, person, color, revision, onFailure}: {
+  map: L.Map; hash: string; person: Person; color: string; revision: number;
+  onFailure: (id: string, failed: boolean) => void;
+}) {
+  const line = useRef<L.Polyline | null>(null);
+  useEffect(() => {
+    const layer = L.polyline([], {color, weight: 4, opacity: .9, interactive: false}).addTo(map);
+    line.current = layer;
+    return () => { layer.remove(); line.current = null; };
+  }, [map, color]);
+  useEffect(() => {
+    let active = true;
+    invoke<[number,number][]>("dispatch", {op:"map_trail", body:{hash, person:person.id}})
+      .then(points => {
+        if (!active) return;
+        line.current?.setLatLngs(points).bringToBack();
+        onFailure(person.id, false);
+      })
+      .catch(() => {
+        if (!active) return;
+        line.current?.setLatLngs(person.trail.map(ll));
+        onFailure(person.id, true);
+      });
+    return () => { active = false; };
+  }, [map, color, hash, person.id, person.posTime, person.node, revision]);
+  return null;
+}
+
 export default function TacticalMap({
   inspect,
   s,
@@ -115,7 +148,43 @@ export default function TacticalMap({
   const [pinKey, pickPin] = useState("");
   const selectedPin = items.find(e => e.kind === "PIN" && pointId(e) === pinKey);
   useEffect(() => { pickPin(""); }, [s.room.hash, tool]);
-  const [trails, show] = useState(true);
+  const [trailMenu, show] = useState(false);
+  const [trails, selectTrails] = useState(new Map<string, string>());
+  const [unavailable, setUnavailable] = useState(new Set<string>());
+  const trailBox = useRef<HTMLDivElement>(null);
+  function reportTrail(id: string, failed: boolean) {
+    setUnavailable(old => {
+      if (old.has(id) === failed) return old;
+      const next = new Set(old);
+      if (failed) next.add(id); else next.delete(id);
+      return next;
+    });
+  }
+  useEffect(() => {
+    if (!trailMenu) return;
+    function outside(e: PointerEvent) {
+      if (!trailBox.current?.contains(e.target as Node)) show(false);
+    }
+    function escape(e: KeyboardEvent) { if (e.key === "Escape") show(false); }
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [trailMenu]);
+  function toggleTrail(id: string) {
+    selectTrails(old => {
+      const next = new Map(old);
+      if (!next.delete(id)) {
+        const used = new Set(next.values());
+        let i = 0;
+        while (used.has(`hsl(${(i * 137.508) % 360} 95% 65%)`)) i++;
+        next.set(id, `hsl(${(i * 137.508) % 360} 95% 65%)`);
+      }
+      return next;
+    });
+  }
   useEffect(() => {
     const m = L.map(div.current!, {
       attributionControl: false,
@@ -211,7 +280,7 @@ export default function TacticalMap({
       tiles.remove();
     };
   }, [layer, s.tile, rev]);
-  const freshness = people.map((p) => Number(staleFix(p, now))).join("");
+  const freshness = people.map((p) => Number(offline(p, now))).join("");
   useEffect(() => {
     const m = map.current!,
       g = L.layerGroup().addTo(m);
@@ -317,18 +386,12 @@ export default function TacticalMap({
     if (s.room.base) marker(s.room.base, "Komuta", "base", "★");
     for (const p of people)
       if (p.pos) {
-        if (trails)
-          L.polyline(p.trail.slice(-500).map(ll), {
-            weight: 2,
-            color: "#60d8fb",
-            opacity: 0.7,
-          }).addTo(g);
         marker(
           p.pos,
-          p.name + (staleFix(p, now) ? " • Eski GPS" : "") + (p.off ? " • Telefon konum paylaşımı kapalı" : ""),
-          staleFix(p, now) ? "stale" : p.type,
+          p.name + (offline(p, now) ? " • Çevrimdışı • Son Konum" : "") + (p.off ? " • Telefon konum paylaşımı kapalı" : ""),
+          offline(p, now) ? "stale" : p.type,
           p.type === "radio" ? "◉" : p.type === "app" ? "▯" : "✣",
-          staleFix(p, now),
+          offline(p, now),
         );
       }
     for (const a of alarms)
@@ -355,7 +418,6 @@ export default function TacticalMap({
     points,
     s.room.base?.lat,
     s.room.base?.lon,
-    trails,
     freshness,
     tool,
     inspect,
@@ -415,6 +477,9 @@ export default function TacticalMap({
       </div>
       <div className="map-viewport">
         <div className={"canvas " + (tool ? "cross" : "")} ref={div} />
+        {map.current && people.filter(p => trails.has(p.id)).map(p =>
+          <Trail key={p.id} map={map.current!} hash={s.room.hash} person={p}
+            color={trails.get(p.id)!} revision={s.master?.revision ?? 0} onFailure={reportTrail} />)}
         {selectedPin && <article className="point-popup" aria-label="Nokta ayrıntıları">
           <div className="line"><strong><PointIcon kind={selectedPin.data.kind}/> {pointLabel(selectedPin)}</strong>
             <button aria-label="Kapat" onClick={() => pickPin("")}>×</button></div>
@@ -450,9 +515,25 @@ export default function TacticalMap({
           >
             <Ruler />
           </button>
-          <button className={trails ? "on" : ""} onClick={() => show(!trails)}>
-            İz
-          </button>
+          <div className="trail-control" ref={trailBox}>
+            <button aria-expanded={trailMenu} className={trails.size || trailMenu ? "on" : ""}
+              onClick={() => show(!trailMenu)}>İz</button>
+            {trailMenu && <section className="trail-menu" aria-label="Personel izleri">
+              <div className="line"><strong>Personel izleri ({trails.size})</strong>
+                <button disabled={!trails.size} onClick={() => selectTrails(new Map())}>Temizle</button>
+              </div>
+              {!people.length && <p>Henüz personel yok</p>}
+              {people.map(p => <label key={p.id}>
+                <input type="checkbox" checked={trails.has(p.id)} onChange={() => toggleTrail(p.id)}
+                  style={{accentColor:trails.get(p.id)}} />
+                <span><strong style={{color:trails.get(p.id)}}>{p.name}</strong>
+                  <small>{offline(p, now) ? "Çevrimdışı" : "Çevrimiçi"} • Son sinyal {p.last ? new Date(p.last).toLocaleString("tr-TR") : "—"}</small>
+                  {!p.pos && <small>Konum yok</small>}
+                  {trails.has(p.id) && unavailable.has(p.id) && <small>Geçmiş okunamadı • İz sınırlı</small>}
+                </span>
+              </label>)}
+            </section>}
+          </div>
         </div>
         {(fallback || (layer === "local" && !s.tile) || missing) && (
           <div className="mapnote" style={tool ? {bottom:112}:undefined}>
