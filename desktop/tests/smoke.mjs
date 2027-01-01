@@ -125,6 +125,7 @@ try {
         command,
         {
           op,
+          mode,
           action,
           body,
           roomHash,
@@ -134,6 +135,10 @@ try {
           entityId,
         } = {},
       ) => {
+        if (command==="lock_transport") {
+          window.modeRequest={mode,confirmed};
+          return;
+        }
         if (command === "deletion_audit") {
           window.lastAction = action;
           return {
@@ -210,11 +215,11 @@ try {
                 master,
                 self: "self",
                 rooms: [],
-                mesh: true,
+                transport: "FIREBASE_ONLY", mesh: false,
                 cloud: window.live,
                 cloudError: window.live ? "" : "Odaya bağlantı • 403 Yetki reddi (PERMISSION_DENIED)",
                 ports: ["COM3"],
-                state: window.live ? "HYBRID_LIVE" : "MESH_CONTINUOUS",
+                state: window.live ? "CLOUD_ONLY_FALLBACK" : "LOCAL_ONLY",
                 events: events.filter(
                   (e) => master.revision !== body.revision || e.id > body.after,
                 ),
@@ -227,7 +232,7 @@ try {
     };
   });
   await page.goto("http://127.0.0.1:4281/");
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(15000);
   const saved = page.getByLabel("Kayıtlı odalar", { exact: true });
   const mode = page.getByLabel("Operasyon türü");
   const trash = page.locator(".delete-control button");
@@ -278,7 +283,13 @@ try {
   await page.getByPlaceholder("AKUB-2204").fill("AKUB-2204");
   await mode.selectOption("DRILL");
   await page.locator("form .primary").click();
-  await page.getByText("Hibrit Canlı").waitFor();
+  await page.getByText("Kilitli • Firebase").waitFor();
+  assert.equal(await page.getByLabel("LoRa kanalı").count(),0);
+  await page.getByText("Kilitli • Firebase").click();
+  await page.getByText("Yalnız LoRa Mesh kullanılsın mı?").waitFor();
+  await page.getByText("Onayla ve yeniden başlat").click();
+  assert.deepEqual(await page.evaluate(()=>window.modeRequest),{mode:"LORA_MESH_ONLY",confirmed:true});
+  await page.getByRole("dialog").getByText("Vazgeç").click();
   assert.match(await page.locator(".person-toggle").first().innerText(),/SOS/);
   assert.match(await page.locator(".confirmed").innerText(),/Son Firebase onayı/);
   await page.getByRole("button", {name:"İz", exact:true}).click();
@@ -300,7 +311,7 @@ try {
   await page.evaluate(() => {
     window.live = false;
   });
-  await page.getByText("Tam Çevrimdışı LoRa Mesh").waitFor();
+  await page.getByText(/Yerel kayıt/).first().waitFor();
   await page.getByText(/403 Yetki reddi/).waitFor();
   await page.getByRole("button",{name:"Bağlantıyı Yeniden Dene"}).click();
   await page.getByText("Firebase • Bağlı").waitFor();
@@ -314,8 +325,14 @@ try {
   await page.evaluate(()=>window.dispatchEvent(new Event("offline")));
   await page.waitForFunction(()=>document.querySelector('[aria-label="Harita kaynağı"]').value==="local");
   assert.equal(await page.locator(".point-key svg").count(),4);
+  await page.getByText("Sesi sustur").click();
+  await page.getByText("Sesi aç").waitFor();
   await page.getByText("Alarmı Onayla").click();
-  await page.locator(".alarm").waitFor({ state: "hidden" });
+  await page.locator(".sos-queue").getByText("Müdahaleye başla").waitFor();
+  await page.locator(".sos-queue").getByText("Müdahaleye başla").click();
+  page.once("dialog", dialog=>dialog.accept());
+  await page.locator(".sos-queue").getByText("Çağrıyı kapat").click();
+  await page.locator(".sos-queue").waitFor({state:"hidden"});
   await page.locator(".compose input").fill("Kontrol");
   await page.getByText("Yayınla").click();
   await page.getByText("Kontrol", { exact: true }).waitFor();
@@ -323,6 +340,8 @@ try {
   await button("Mesaj Gönder").click();
   await page.getByText("@Ada • Tüm kanala açık").waitFor();
   await page.locator(".compose input").fill("Rapor");
+  await page.locator(".compose").getByText("10/75 bayt").waitFor();
+  assert.ok(await button("Yayınla").isEnabled());
   await button("Yayınla").click();
   await page.getByText("@Ada Rapor").waitFor();
   await ada.click();

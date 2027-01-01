@@ -732,3 +732,7 @@ footer code {
 .trail-menu small { display: block; color: #c6d5e3; margin-top: 3px; }
 @container (max-width:460px) { .trail-menu { top: 40px; right: 0; } }
 .mapbuttons .trail-menu button { width: auto; height: 30px; margin-bottom: 6px; }
+
+.sos-queue { max-height: 26vh; overflow-y: auto; }
+.sos-queue .alarm { flex-wrap: wrap; gap: 8px; padding: 6px 14px; border-bottom: 1px solid #ffffff44; }
+.sos-queue .alarm strong { min-width: 185px; }

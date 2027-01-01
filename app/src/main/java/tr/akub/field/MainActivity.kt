@@ -333,7 +333,8 @@ fun Console(vm: FieldModel) {
                                         else "",
                                     if (path == Pathway.OFF) Amber else Mint,
                                 )
-                            if (room.isNotBlank()) Label("Son Firebase onayı • " +
+                            Label("Kilitli • "+vm.sync.transport.label)
+                            if (!vm.sync.meshOnly && room.isNotBlank()) Label("Son Firebase onayı • " +
                                 (confirmed?.takeIf { it.first==room }?.second?.let { stamp(it) } ?: "—"))
                             Label(
                                 when {

@@ -215,6 +215,8 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
     let mut sent = Instant::now() - Duration::from_secs(20);
     let mut pending: Option<(u32, i64)> = None;
     let mut partial = Instant::now();
+    let mut disabled = false;
+    let mut busy_until = Instant::now();
     loop {
         if watch.elapsed().as_secs() >= 2 {
             let active = room(c)?;
@@ -244,7 +246,7 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
             port.write_all(&frame(&cmd)?)?;
             beat = Instant::now()
         }
-        if ready && sent.elapsed().as_secs() >= 10 {
+        if ready && !disabled && Instant::now()>=busy_until && sent.elapsed().as_secs() >= 15 {
             let active = room(c)?;
             if active.hash != r.hash || active.port != r.port || active.channel != r.channel {
                 return Ok(());
@@ -256,7 +258,9 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
                 mark(c, id, false)?
             }
             if let Some((id, _, e)) = next(c, r, true)? {
-                let pid = radio_id(&r.hash, id);
+                let pid = if matches!(e.kind.as_str(),"SOS"|"SACK") {
+                    (uuid::Uuid::new_v4().as_u128() as u32).max(256)
+                } else { radio_id(&r.hash,id) };
                 let msg = ToRadio {
                     packet: Some(MeshPacket {
                         to: u32::MAX,
@@ -293,6 +297,20 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
                     if f.rebooted {
                         bail!("Telsiz yeniden başladı")
                     }
+                    if let Some(ch)=&f.channel {
+                        if ch.index==r.channel as i32 {
+                            disabled=!matches!(ch.role,1|2);
+                            if disabled {put(c,"channelWarning",&format!("LoRa kanalı uyuşmuyor • Telsizde {} kapalı",r.channel))?;}
+                        }
+                    }
+                    if f.queue_status.as_ref().is_some_and(|q|q.free==0) {
+                        busy_until=Instant::now()+Duration::from_secs(30);
+                    }
+                    if let Some(metrics)=f.node_info.as_ref().filter(|n| own!=0 && n.num==own).and_then(|n|n.device_metrics.as_ref()) {
+                        if metrics.channel_utilization.unwrap_or_default()>50. || metrics.air_util_tx.unwrap_or_default()>5. {
+                            busy_until=Instant::now()+Duration::from_secs(60);
+                        }
+                    }
                     if let Some(m) = &f.my_info {
                         own = m.my_node_num;
                     }
@@ -304,6 +322,11 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
                         if q.mesh_packet_id == pid {
                             mark(c, id, q.res == 0)?;
                             pending = None;
+                        }
+                    }
+                    if let Some(p)=&f.packet {
+                        if p.channel!=r.channel && p.decoded.as_ref().is_some_and(|d|d.payload.starts_with(b"A1|")) {
+                            put(c,"channelWarning",&format!("LoRa kanalı uyuşmuyor • Beklenen {}, alınan {}",r.channel,p.channel))?;
                         }
                     }
                     if let Ok(Some(e)) = receive(r, f, own) {
@@ -321,6 +344,7 @@ fn session(c: &mut Connection, r: &Room) -> Result<()> {
     }
 }
 pub fn start(h: Hub) {
+    if !mesh_only(){return}
     let other = h.clone();
     thread::spawn(move || loop {
         if let Ok(c) = other.connect() {

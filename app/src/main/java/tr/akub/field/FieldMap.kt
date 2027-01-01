@@ -75,6 +75,7 @@ fun FieldMap(
                     )
                     setUseDataConnection(false)
                 } else {
+                    setUseDataConnection(online)
                     setTileSource(TileSourceFactory.MAPNIK)
                     overlayManager.tilesOverlay.setColorFilter(TilesOverlay.INVERT_COLORS)
                 }

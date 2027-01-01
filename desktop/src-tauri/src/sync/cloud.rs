@@ -229,6 +229,7 @@ fn grant(client: &Client, a: &Auth, hash: &str) -> Result<()> {
     Ok(())
 }
 pub fn authorize(c: &Connection, hash: &str, change: Option<i64>) -> Result<i64> {
+    require_cloud()?;
     ensure!(crate::protocol::akub_mesh::hex(hash,64));
     let client = Client::builder().timeout(Duration::from_secs(12)).build()?;
     let a = login_for(&client, &get(c,"cloudUid")?).map_err(|e| anyhow::anyhow!(diagnostic(&e)))?;
@@ -301,6 +302,7 @@ fn join(client: &Client, a: &Auth, c: &Connection, r: &mut Room) -> Result<()> {
             }
         }
     }
+    if !grant_warning.is_empty() {put(c,&lease_key(c,&r.hash)?,"")?;}
     put(c,"grantWarning",grant_warning)?;
     r.expires = remote_deadline(f)?;
     store_deadline(c,&r.hash,r.expires)?;
@@ -335,13 +337,25 @@ fn normalize(doc: &V) -> Result<Event> {
         ensure!(crate::protocol::akub_mesh::hex(string(&b["sosId"])?,16));
         d["sosId"]=b["sosId"].clone();
         if kind=="sos_state" {
-            ensure!(matches!(b["phase"].as_str(),Some("ACKED_BY_CMD"|"IN_PROGRESS"|"CLOSED")));
+            ensure!(matches!(b["phase"].as_str(),Some("DELIVERED_TO_CMD"|"ACKED_BY_CMD"|"IN_PROGRESS"|"CLOSED")));
             d["phase"]=b["phase"].clone();
             "SACK"
         } else {
             d["text"]=b["message"].clone();
-            d["lat"]=b["attached"]["lat"].clone();
-            d["lon"]=b["attached"]["lon"].clone();
+            if let Some(q)=b["quality"].as_str() {
+                ensure!(match q {
+                    "NO_FIX"=>b["attached"].is_null() && b["ageSec"].is_null(),
+                    "FRESH"=>b["ageSec"].as_u64().is_some_and(|n|n<=15),
+                    "STALE"=>b["ageSec"].as_u64().is_some_and(|n|n>15),
+                    _=>false
+                });
+                d["quality"]=json!(q);
+                d["ageSec"]=b["ageSec"].clone();
+            }
+            if b["quality"]!="NO_FIX" {
+                d["lat"]=b["attached"]["lat"].clone();
+                d["lon"]=b["attached"]["lon"].clone();
+            }
             "SOS"
         }
     } else if let Some(o) = b["akub"].as_object() {
@@ -428,7 +442,7 @@ fn normalize(doc: &V) -> Result<Event> {
     if k == "MSG" || k == "SOS" {
         ensure!(!string(&d["text"])?.is_empty());
     }
-    if matches!(k, "LOC" | "SOS" | "SEC" | "PIN") || d.get("lat").is_some() {
+    if matches!(k,"LOC"|"SEC"|"PIN") || (k=="SOS" && d["quality"]!="NO_FIX") || d.get("lat").is_some() {
         crate::protocol::akub_mesh::point(&d)?;
     }
     if k == "POLY" {
@@ -554,7 +568,9 @@ fn android(r: &Room, e: &Event, a: &Auth) -> Result<(String, String, V)> {
         "SOS" if d["sosId"].is_string() => {
             b["sosId"]=d["sosId"].clone();
             b["message"]=d["text"].clone();
-            b["attached"]=pos;
+            if d["quality"]!="NO_FIX" { b["attached"]=pos; }
+            b["quality"]=d["quality"].clone();
+            b["ageSec"]=d["ageSec"].clone();
             b["profile"]["name"]=d["name"].clone();
             "sos"
         }
@@ -793,6 +809,7 @@ fn cycle(
     Ok(())
 }
 pub fn start(h: Hub) {
+    if mesh_only() {return}
     // LAN state replication paused while Firestore is authoritative.
     mirror::start(h.clone());
     thread::spawn(move || {
@@ -839,6 +856,10 @@ pub fn start(h: Hub) {
                 continue;
             }
             if let Err(e) = cycle(&mut c, &client, &mut auth, &mut joined, &mut r) {
+                if matches!(e.downcast_ref::<reqwest::Error>().and_then(|e|e.status()),Some(StatusCode::FORBIDDEN|StatusCode::UNAUTHORIZED)) ||
+                    e.to_string().contains("yetkisi devre dışı") {
+                    if let Ok(key)=lease_key(&c,&r.hash) {let _=put(&c,&key,"");}
+                }
                 if e.downcast_ref::<reqwest::Error>().and_then(|e|e.status()) == Some(StatusCode::UNAUTHORIZED) {
                     auth = None;
                 }
@@ -1051,6 +1072,14 @@ mod tests {
         assert_eq!(e.kind,"SOS");
         assert_eq!(e.data["sosId"],body["sosId"]);
         assert_eq!(e.data["lat"],41);
+    }
+    #[test]
+    fn android_without_gps() {
+        let b=json!({"profile":{"name":"Ali","role":"Arama"},"sosId":"abcdef0123456789","quality":"NO_FIX","message":"Acil"});
+        let doc=json!({"name":"entries/abc_sos_test","updateTime":"2026-01-01T00:00:00Z","fields":{"owner":sv("abc"),"time":{"integerValue":"1700000000000"},"kind":sv("sos"),"body":sv(&b.to_string())}});
+        let e=normalize(&doc).unwrap();
+        assert_eq!(e.data["quality"],"NO_FIX");
+        assert!(e.data.get("lat").is_none());
     }
     #[test]
     fn android_live() {

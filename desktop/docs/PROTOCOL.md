@@ -1,12 +1,12 @@
 # AKUB-MESH-v1
 
-The canonical codec is [akub_mesh.rs](../src-tauri/src/protocol/akub_mesh.rs). The Android 2.4 implementation uses MeshBridge.kt and MeshReceive.kt. See [Field sync](FIELD-SYNC.md).
+The canonical codec is [akub_mesh.rs](../src-tauri/src/protocol/akub_mesh.rs). The Android 2.5 implementation uses MeshBridge.kt and MeshReceive.kt. See [Field sync](FIELD-SYNC.md).
 
 ## Transport
 
 Use one complete UTF-8 payload in a Meshtastic decoded Data packet per event. There is no BOM, NUL terminator, CR/LF, fragmentation, escaping or JSON wrapping. The upper limit of **120 bytes includes the checksum and separators**. Check Kotlin `toByteArray(Charsets.UTF_8).size` before enqueueing. Use port 256 (PRIVATE_APP) for structured packets or port 1 (TEXT_MESSAGE_APP) for text compatibility. Desktop sends SEC on 256 and MSG/SOS on 1. Ordinary non-prefixed port 1 text appears as a channel message from the originating node. Discard malformed A1 packets.
 
-Android uses its paired radio's [Meshtastic client API](https://meshtastic.org/docs/development/device/client-api/) to send a serialized ToRadio with packet.decoded.payload, selected channel and broadcast destination 0xffffffff. Drain FromRadio on BLE notifications. The USB-only prefix is **not** part of BLE or the application payload. USB framing is 94 C3 followed by a big-endian 16-bit body length (1–512) and a protobuf message. The [proto subset](../src-tauri/proto/mesh.proto) follows the [Meshtastic definitions](https://github.com/meshtastic/protobufs/tree/master/meshtastic). Raw Meshtastic positions use E7. A1 positions use E6.
+Android uses its paired radio's [Meshtastic client API](https://meshtastic.org/docs/development/device/client-api/) to send a serialized ToRadio with packet.decoded.payload, selected channel and broadcast destination 0xffffffff. Drain FromRadio through BLE characteristic reads. The USB-only prefix is **not** part of BLE or the application payload. USB framing is 94 C3 followed by a big-endian 16-bit body length (1–512) and a protobuf message. The [proto subset](../src-tauri/proto/mesh.proto) follows the [Meshtastic definitions](https://github.com/meshtastic/protobufs/tree/master/meshtastic). Raw Meshtastic positions use E7. A1 positions use E6.
 
 ## Grammar
 
@@ -15,7 +15,7 @@ A1|TYPE|roomPrefix|senderShortId|tsSec|BODY|CRC
 LOC BODY = callsign|role|latE6|lonE6|altM|battery|mode|status
 SEC BODY = worksiteCode|asrLevel|triage|latE6|lonE6|status
 MSG BODY = text
-SOS BODY = callsign|role|latE6|lonE6|text|sosId
+SOS BODY = callsign|role|latE6|lonE6|text|sosId[|quality]
 SACK BODY = sosId|phase
 ~~~
 
@@ -40,7 +40,18 @@ A1|SEC|0123456789ab|89abcdef|1700000000|B-4a|3|C|1000000|-2000000|ACTIVE|FD99
 
 Deduplicate by full room, originating sender and packet ID. For multi-transport replay also match sender, type, original second and the semantic content in Event::logical. MSG uses text, LOC uses rounded position and status, SOS uses the full room and sosId, SEC uses code, ASR, triage and state. Avoid sending two distinct updates with the same semantic key in one second. A compact packet cannot carry all rich cloud metadata. First accepted representation wins for identical logical events. The desktop keeps older history and orders the map by event time.
 
-The checksum only detects corruption. Short IDs, prefixes and radio payloads provide no authentication or authority to delete. Use a dedicated private channel per operation with separately provisioned keys. Channel indices are local to the connected radio. Non-A1 radio telemetry has no room identity. Verify physical device assignments before linking. Bind each originating !node to its eight-hex sender in the room. Android accepts SACK only from an explicitly configured !node:sender:cmd pair. SACK uses port 256. SOS IDs are 16 lowercase hex digits generated once per alert (first 16 hex characters of SHA-256 of a random UUID string). For legacy SOS frames without IDs, receivers use the same hash prefix of the complete wire bytes including CRC. Each command transition queues an immutable SACK and a Firebase sos_state entry. Lifecycle is CREATED → QUEUED → RADIO_SENT → ACKED_BY_CMD → IN_PROGRESS → CLOSED. Firebase delivery is independent and allows command acknowledgement without claiming RADIO_SENT. Apply the highest confirmed command phase even when packets arrive out of order. Android RADIO_SENT means a successful BLE characteristic write. A successful queue status means acceptance by the local radio, not delivery to a responder.
+CRC detects corruption. Radio IDs and room prefixes alone do not prove authority. Use separately provisioned private channels and confirm sender IDs in person. Pair each originating node with its short sender ID for this room. A local Android QR membership can have a provisional sender ID. Recheck the displayed ID after binding a Firebase identity.
+
+### Transport lock and command authorization
+
+* Both clients start in FIREBASE_ONLY unless the operator has confirmed LORA_MESH_ONLY. Restart to apply the lock. Android closes for a manual relaunch. Stop tracking and location sharing first. Desktop reloads automatically. There is no automatic bridge. Desktop jobs for the other transport stay dormant. Android reuses the Room outbox, so switching to Firebase can publish unsent local changes. Avoid switching during an incident.
+* Use the same channel index 0–7 on both radios and applications. Default 0. Check the region, radio preset, key and channel names separately. The clients reject a different packet channel and pause sending if firmware reports the chosen channel disabled. Silence cannot identify the remote channel.
+* In Firebase mode, select **LoRa yetkisi al** in the active room before going off-grid. A successful device and room grant check authorizes that desktop installation, UID and room for 12 hours. Time is local. Revoke locally or revalidate online. A disconnected radio cannot observe remote grant changes. Incoming allowlisted SOS remains available after expiry. Operator acknowledgement and Mesh SACK dispatch require valid authorization. Offline callers must have an authorized console prepared before departure.
+* On Android, verify the radio and displayed sender ID out of band, save the room allowlist using !node:sender:cmd for command nodes only. Reconfirm every 12 hours and after a channel change. Local revocation strips command privileges without dropping SOS reception. The allowlist is an operational trust policy, not a digital signature.
+* SACK uses port 256 and the same 16-hex sosId derived from the first 16 SHA-256 hex digits of a random UUID. Keep the original timestamp and incident ID on retries. Generate a new radio packet ID for each retry. Older SOS frames without IDs use the first 16 hash digits of the complete wire bytes including CRC.
+* CREATED → QUEUED → SENT_TO_RADIO (legacy RADIO_SENT) indicates local radio handoff. FIREBASE_SENT means Firestore accepted the document. DELIVERED_TO_CMD is a durable command-side receipt. ACKED_BY_CMD → IN_PROGRESS → CLOSED are operator actions. A receipt never stops retries. Apply the highest confirmed phase. Radio retries use 60, 120, 240 then 300 seconds with shared pacing and queue backpressure. Firmware still owns regional duty limits. Firebase retries check the same immutable document instead of appending duplicate alerts.
+* The optional final SOS quality token is F plus age in seconds (0–15), S plus age in seconds (>15), or N with both coordinates represented by a single dash each. Firestore uses quality FRESH, STALE or NO_FIX and ageSec when known. Age is measured at creation. Older frames remain readable with unknown age. Upgrade both ends before using extended frames.
+
 SOS / SACK interoperability vectors
 
 ~~~

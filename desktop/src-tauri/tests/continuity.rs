@@ -37,7 +37,7 @@ fn relay_and_cloud_replay() {
     e.packet = "rf-2".into();
     e.data = json!({"text":"Yeni"});
     assert!(ingest(&mut c, &h, &e).unwrap());
-    assert!(next(&c, &room(&c).unwrap(), false).unwrap().is_some());
+    assert!(next(&c, &room(&c).unwrap(), false).unwrap().is_none()); // no cross-transport bridge
     assert!(audit(&mut c, &h, 1, "DELETE", "test").is_err());
 }
 #[test]
@@ -46,12 +46,12 @@ fn transactional_queue() {
     assert!(local(&mut c, &h, "MSG", json!({"text":"X".repeat(130)})).is_err());
     local(&mut c, &h, "MSG", json!({"text":"Komuta"})).unwrap();
     let r = room(&c).unwrap();
-    let (id, _, e) = next(&c, &r, true).unwrap().unwrap();
-    mark(&c, id, true).unwrap();
+    let (id, op, e) = next(&c, &r, false).unwrap().unwrap();
+    assert_eq!(op,"put");
     assert!(next(&c, &r, true).unwrap().is_none());
-    assert_eq!(next(&c, &r, false).unwrap().unwrap().2.id, e.id);
     assert!(audit(&mut c, &h, e.id, "DELETE", "test").is_err());
-    assert_eq!(next(&c, &r, false).unwrap().unwrap().1, "put");
+    mark(&c,id,true).unwrap();
+    assert!(next(&c,&r,false).unwrap().is_none());
     assert!(c.execute("DELETE FROM events", []).is_err());
 }
 #[test]
@@ -124,9 +124,9 @@ fn recovery_after_restart() {
     hub.init().unwrap();
     let mut c = hub.connect().unwrap();
     let s = snapshot(&mut c, 0, &h).unwrap();
-    assert_eq!(s["queued"], 4);
+    assert_eq!(s["queued"], 2);
     assert_eq!(
-        next(&c, &room(&c).unwrap(), true).unwrap().unwrap().2.kind,
+        next(&c, &room(&c).unwrap(), false).unwrap().unwrap().2.kind,
         "SOS"
     );
     drop(c);
@@ -169,10 +169,10 @@ fn sos_lifecycle_and_delivery_are_independent() {
         local(&mut c,&h,"SOS",json!({"text":"Acil","name":"Ada","role":"Arama","lat":40,"lon":35})).unwrap();
     }
     assert!(audit(&mut c,&h,1,"ACK","").is_err());
-    let (job,_,e)=next(&c,&room(&c).unwrap(),true).unwrap().unwrap();
+    let (job,_,e)=next(&c,&room(&c).unwrap(),false).unwrap().unwrap();
     mark(&c,job,true).unwrap();
-    assert!(next(&c,&room(&c).unwrap(),false).unwrap().is_some());
-    let (_,_,second)=next(&c,&room(&c).unwrap(),true).unwrap().unwrap();
+    assert!(next(&c,&room(&c).unwrap(),true).unwrap().is_none());
+    let (_,_,second)=next(&c,&room(&c).unwrap(),false).unwrap().unwrap();
     assert_ne!(second.data["sosId"],e.data["sosId"]);
     assert!(audit(&mut c,&h,1,"CLOSED","").is_err());
     for phase in ["ACKED_BY_CMD","IN_PROGRESS","CLOSED"] {
@@ -180,7 +180,7 @@ fn sos_lifecycle_and_delivery_are_independent() {
         assert!(audit(&mut c,&h,1,phase,"").is_err());
     }
     let path:String=c.query_row("SELECT group_concat(action,',') FROM (SELECT action FROM audit WHERE event=1 ORDER BY seq)",[],|q|q.get(0)).unwrap();
-    assert_eq!(path,"CREATED,QUEUED,RADIO_SENT,ACKED_BY_CMD,IN_PROGRESS,CLOSED");
+    assert_eq!(path,"CREATED,QUEUED,FIREBASE_SENT,ACKED_BY_CMD,IN_PROGRESS,CLOSED");
 }
 
 #[test]
@@ -194,7 +194,7 @@ fn duplicate_sos_records_both_receipts_once() {
     e.ts+=50;
     assert!(!ingest(&mut c,&h,&e).unwrap());
     assert!(!ingest(&mut c,&h,&e).unwrap());
-    let counts:(i64,i64)=c.query_row("SELECT count(DISTINCT event),count(*) FROM audit WHERE action IN ('RADIO_SENT','FIREBASE_SENT')",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    let counts:(i64,i64)=c.query_row("SELECT count(DISTINCT event),count(*) FROM audit WHERE action IN ('SENT_TO_RADIO','FIREBASE_SENT')",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
     assert_eq!(counts,(1,2));
 }
 

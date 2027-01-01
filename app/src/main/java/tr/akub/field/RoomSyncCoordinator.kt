@@ -134,6 +134,7 @@ enum class Pathway(val title: String) {
 }
 
 internal suspend fun routeSync(
+    transport: Transport,
     cloud: suspend () -> Boolean,
     mesh: suspend () -> Boolean,
     report: (String) -> Unit = {},
@@ -147,10 +148,9 @@ internal suspend fun routeSync(
             report(syncError(e))
             false
         }
-    return when {
-        attempt(cloud) -> Pathway.CLOUD
-        attempt(mesh) -> Pathway.MESH
-        else -> Pathway.OFF
+    return when(transport) {
+        Transport.FIREBASE_ONLY -> if(attempt(cloud)) Pathway.CLOUD else Pathway.OFF
+        Transport.LORA_MESH_ONLY -> if(attempt(mesh)) Pathway.MESH else Pathway.OFF
     }
 }
 

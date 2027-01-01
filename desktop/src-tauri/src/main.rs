@@ -17,6 +17,17 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
     let s = |key: &str| b[key].as_str().unwrap_or_default();
     let h = s("hash");
     match op {
+        "command_trust" => {
+            ensure!(room(&c)?.hash==h && b["confirmed"]==true,"Oda veya onay geçersiz");
+            let key=lease_key(&c,h)?;
+            put(&c,&key,"")?;
+            if b["enable"]==true {
+                require_cloud()?;
+                cloud::authorize(&c,h,None)?;
+                ensure!(!get(&c,"cloudUid")?.is_empty() && room(&c)?.hash==h,"Önce Firebase bağlantısını doğrulayın");
+                put(&c,&key,&now().to_string())?;
+            }
+        }
         "map_trail" => {
             ensure!(room(&c)?.hash == h, "Oda değişti");
             let id = s("person");
@@ -66,19 +77,23 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
                     cloud::lifecycle(&c,h,hours)?;
                 }
                 "retry_firebase" => {
+                    require_cloud()?;
                     put(&c, "manualSync", &uuid::Uuid::new_v4().to_string())?;
                 }
                 "leave" => {
                     put(&c, "room", "")?;
                 }
                 "create" => local(&mut c, h, s("kind"), b["data"].clone())?,
-                "audit" => audit(
+                "audit" => {
+                    if !mesh_only() {cloud::authorize(&c,h,None)?;}
+                    audit(
                     &mut c,
                     h,
                     b["id"].as_i64().context("Kayıt seçin")?,
                     s("action"),
                     s("reason"),
-                )?,
+                    )?;
+                }
                 "config" => {
                     let tx = c.transaction()?;
                     let v = &b["value"];
@@ -94,7 +109,9 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
                             let enabled:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE k LIKE 'lan-%' AND length(v)=32)",[],|row|row.get(0))?;
                             put(&tx, "lanEnabled", if enabled { "1" } else { "0" })?;
                         }
-                        "cloud" | "bridge" => {
+                        "bridge" => bail!("Taşıyıcılar arası köprü kapalı"),
+                        "cloud" => {
+                            require_cloud()?;
                             let on = v.as_bool().context("Seçim gerekli")?;
                             tx.execute(
                                 &format!("UPDATE rooms SET {key}=? WHERE hash=?"),
@@ -106,6 +123,7 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
                             }
                         }
                         "port" | "channel" => {
+                            ensure!(mesh_only(),"USB için LoRa Mesh modunu seçin");
                             if key == "port" {
                                 let ports: Vec<String> =
                                     serde_json::from_str(&get(&tx, "ports")?).unwrap_or_default();
@@ -117,7 +135,9 @@ fn execute(hub: Hub, op: &str, b: V) -> Result<V> {
                                     "UPDATE rooms SET port=? WHERE hash=?",
                                     params![s("value"), h],
                                 )?;
+                                put(&tx,"channelWarning","")?;
                             } else {
+                                put(&tx,"channelWarning","")?;
                                 let n = v.as_u64().context("Kanal seçin")?;
                                 ensure!(n < 8);
                                 tx.execute(
@@ -229,6 +249,12 @@ async fn perform<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
+fn lock_transport(app:tauri::AppHandle,hub:tauri::State<'_,Hub>,mode:String,confirmed:bool)->Result<(),String>{
+    if !confirmed || !matches!(mode.as_str(),LORA|FIREBASE) {return Err("Bağlantı onayı gerekli".into())}
+    hub.connect().and_then(|c|put(&c,"transport",&mode)).map_err(|e|e.to_string())?;
+    app.restart()
+}
+#[tauri::command]
 async fn delete_saved_room(
     hub: tauri::State<'_, Hub>,
     room_hash: String,
@@ -272,7 +298,7 @@ async fn delete_entity_and_queue_sync(
 #[tauri::command]
 async fn verify_deletion_sync(hub: tauri::State<'_, Hub>, room_hash: String) -> Result<V, String> {
     let h = hub.inner().clone();
-    perform(move || cloud::verify_deletion_sync(&h, &room_hash)).await
+    perform(move || { require_cloud()?; cloud::verify_deletion_sync(&h, &room_hash) }).await
 }
 #[tauri::command]
 async fn deletion_audit(
@@ -357,9 +383,9 @@ fn main() {
             fs::create_dir_all(&dir)?;
             let h = Hub(dir.join("command.sqlite"));
             h.init()?;
+            init_transport(&h.connect()?)?;
             app.manage(h.clone());
-            meshtastic::start(h.clone());
-            cloud::start(h);
+            if mesh_only() {meshtastic::start(h)} else {cloud::start(h)}
             Ok(())
         })
         .register_asynchronous_uri_scheme_protocol("akubtile", |ctx, req, responder| {
@@ -381,6 +407,7 @@ fn main() {
             });
         })
         .invoke_handler(tauri::generate_handler![
+            lock_transport,
             dispatch,
             delete_saved_room,
             delete_entity_and_queue_sync,

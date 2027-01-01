@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 pub const LIMIT: usize = 120;
 pub fn crc(buf: &[u8]) -> u16 {
@@ -84,6 +84,8 @@ pub fn encode(w: &Wire) -> Result<Vec<u8>> {
             f("status")?
         ),
         "SACK" => format!("{}|{}", f("sosId")?,f("phase")?),
+        "SOS" if v["quality"]=="NO_FIX"=>format!("{}|{}|-|-|{}|{}|N",f("name")?,f("role")?,f("text")?,f("sosId")?),
+        "SOS" if matches!(v["quality"].as_str(),Some("FRESH"|"STALE"))=>format!("{}|{}|{}|{}|{}|{}{}",f("name")?,f("role")?,coords(v)?,f("text")?,f("sosId")?,if v["quality"]=="FRESH" {"F"} else {"S"},v["ageSec"]),
         "SOS" if v.get("sosId").is_some() => format!("{}|{}|{}|{}|{}",f("name")?,f("role")?,coords(v)?,f("text")?,f("sosId")?),
         "SOS" => format!(
             "{}|{}|{}|{}",
@@ -131,7 +133,23 @@ pub fn decode(buf: &[u8]) -> Result<Wire> {
     };
     let data = match (p[1], p.len()) {
         ("MSG", 6) => json!({"text":p[5]}),
-        ("SACK",7) if hex(p[5],16) && matches!(p[6],"ACKED_BY_CMD"|"IN_PROGRESS"|"CLOSED") => json!({"sosId":p[5],"phase":p[6]}),
+        ("SACK",7) if hex(p[5],16) && matches!(p[6],"DELIVERED_TO_CMD"|"ACKED_BY_CMD"|"IN_PROGRESS"|"CLOSED") => json!({"sosId":p[5],"phase":p[6]}),
+        ("SOS",12) if hex(p[10],16) => {
+            let mut d=json!({"name":p[5],"role":p[6],"text":p[9],"sosId":p[10]});
+            if p[11]=="N" {
+                ensure!(p[7]=="-" && p[8]=="-");
+                d["quality"]=json!("NO_FIX");
+            } else {
+                let age=p[11].get(1..).context("GPS yaşı")?.parse::<i64>()?;
+                ensure!((0..=ts).contains(&age));
+                ensure!(p[11].starts_with(if age<=15 {'F'} else {'S'}));
+                d["quality"]=json!(if age<=15 {"FRESH"} else {"STALE"});
+                d["ageSec"]=json!(age);
+                d["lat"]=json!(coord(7)?);
+                d["lon"]=json!(coord(8)?);
+            }
+            d
+        },
         ("SOS",11) if hex(p[10],16) => json!({"name":p[5],"role":p[6],"lat":coord(7)?,"lon":coord(8)?,"text":p[9],"sosId":p[10]}),
         ("SOS", 10) => json!({"name":p[5],"role":p[6],"lat":coord(7)?,"lon":coord(8)?,"text":p[9]}),
         ("LOC", 13) => {
@@ -156,7 +174,7 @@ pub fn decode(buf: &[u8]) -> Result<Wire> {
         }
         _ => bail!("Paket biçimi geçersiz"),
     };
-    if !matches!(p[1],"MSG"|"SACK") {
+    if !matches!(p[1],"MSG"|"SACK") && data["quality"]!="NO_FIX" {
         point(&data)?;
     }
     Ok(Wire {

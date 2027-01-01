@@ -19,6 +19,9 @@ export type SavedRoom = readonly [
   hash: string,
 ];
 export type Snapshot = {
+  transport?: "FIREBASE_ONLY"|"LORA_MESH_ONLY";
+  commandUntil?: number;
+  channelWarning?: string;
   lan?: string;
   lanReady?: boolean;
   master?: {

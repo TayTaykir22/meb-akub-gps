@@ -112,6 +112,20 @@ fun TeamRoom(
             .onFailure { vm.message("Paylaşım başlatılamadı") }
     }
     val notify = rememberLauncherForActivityResult(RequestPermission()) { start() }
+    var switch by remember { mutableStateOf<Transport?>(null) }
+    switch?.let { next ->
+        AlertDialog(onDismissRequest={switch=null},title={Text(next.label+" kilitlensin mi?")},
+            text={Text("Uygulama kapanacak. Yeniden açtığınızda yalnız seçili bağlantı çalışacak. Bekleyen yerel kayıtlar seçilen kanala uygun olduğunda gönderilebilir. Açık SOS çağrılarının iletimi kesilebilir.")},
+            confirmButton={Btn("Onayla ve kapat"){
+                switch=null
+                if(sharing || (c.applicationContext as FieldApp).gps.recording.value!=null)
+                    vm.message("Önce konum paylaşımını ve iz kaydını durdurun.")
+                else if(settings.edit().putString("transport",next.name).commit()) {
+                    (c as? android.app.Activity)?.finishAndRemoveTask()
+                    kotlin.system.exitProcess(0)
+                } else vm.message("Bağlantı tercihi kaydedilemedi")
+            }},dismissButton={Alt("Vazgeç"){switch=null}})
+    }
     Column {
         Actions {
             Choice("Operasyon", view == 0) { view = 0 }
@@ -129,6 +143,12 @@ fun TeamRoom(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     item {
+                        Label("Bağlantı kilidi • "+repo.transport.label)
+                        Actions {
+                            Transport.entries.forEach { t ->
+                                Choice(t.label,repo.transport==t) { if(t!=repo.transport) switch=t }
+                            }
+                        }
                         conflicts.forEach { Label("Çakışma • " + it, Amber) }
                         if (diagnostic.isNotEmpty()) Label("Son hata • " + diagnostic, Amber)
                         if (quarantined > 0) Alt("Karantina ($quarantined) • Tekrar dene") {
@@ -145,7 +165,7 @@ fun TeamRoom(
                         Label(
                             notice.ifEmpty { "Oda kodu veya QR ile katılın" } +
                                 " • Bekleyen $queued",
-                            if (online) Mint else Amber,
+                            if (if(repo.meshOnly) repo.mesh.connected else online) Mint else Amber,
                         )
                     }
                     item {
@@ -204,7 +224,7 @@ fun TeamRoom(
                                 }
                             }
                         }
-                    item {
+                    if(repo.meshOnly) item {
                         Block {
                             Alt(
                                 if (advanced) "Bağlantı ayarlarını kapat"
@@ -234,14 +254,30 @@ fun TeamRoom(
                                     }
                                 }
                                 if (room.isNotBlank()) {
+                                    var channel by remember(room) { mutableIntStateOf(repo.channel(room)) }
+                                    Label("LoRa kanalı $channel • Komuta ve telsizle aynı kanalı seçin",Amber)
+                                    (0..7).chunked(4).forEach { group -> Actions { group.forEach { n -> Choice(n.toString(),channel==n) {
+                                        channel=n
+                                        settings.edit().putInt("channel."+room,n).remove("cmd."+room).apply()
+                                        repo.mesh.close()
+                                    } } } }
+                                    var until by remember(room,channel) { mutableLongStateOf(settings.getLong("cmd."+room,0)) }
+                                    Label(if(trustedSince(until,now)) "Komuta güveni • "+stamp(until+TRUST_MS)+" tarihine kadar"
+                                        else "Komuta onayı kapalı • :cmd kimliğini merkezle doğrulayın",Amber)
                                     var peers by remember(room) { mutableStateOf(settings.getString("peers."+room,"").orEmpty()) }
                                     Label("Gönderen • " + sha(operation?.memberUid.orEmpty()).take(8))
                                     Field("İzinli cihazlar • !1234abcd:89abcdef[:cmd]", peers) { peers=it }
-                                    Alt("Cihaz izinlerini kaydet") {
+                                    Alt("Kimlikleri doğruladım • 12 saat yetkilendir") {
                                         if (runCatching { meshPeers(peers) }.isSuccess) {
-                                            settings.edit().putString("peers."+room,peers).apply()
+                                            until=System.currentTimeMillis()
+                                            settings.edit().putString("peers."+room,peers).putLong("cmd."+room,until).apply()
                                             vm.message("Oda cihaz izinleri kaydedildi")
                                         } else vm.message("Virgülle ayırın • Komuta için :cmd ekleyin")
+                                    }
+                                    Alt("Komuta yetkisini iptal et") {
+                                        until=0
+                                        settings.edit().remove("cmd."+room).apply()
+                                        repo.mesh.close()
                                     }
                                 }
                                 Label(
@@ -388,10 +424,10 @@ private fun Chat(vm: FieldModel, fix: Fix?, entries: List<DisplayEntry>, pending
     var confirm by remember { mutableStateOf<String?>(null) }
     confirm?.let { room ->
         AlertDialog(onDismissRequest={confirm=null}, title={Text("SOS gönderilsin mi?")},
-            text={Text("Güncel konumunuz acil çağrıyla paylaşılacak.")},
+            text={Text(if(fix==null) "GPS yok. Varsa son bilinen konum ve yaşı paylaşılacak, yoksa konumsuz gönderilecek." else "Güncel konumunuz acil çağrıyla paylaşılacak.")},
             confirmButton={Btn("SOS Gönder") {
                 confirm=null
-                vm.work { vm.sync.sos(requireNotNull(fix?.p) { "Güncel konum bekleniyor" },room) }
+                vm.work { vm.sync.sos(fix?.p,room) }
             }}, dismissButton={Alt("Vazgeç") {confirm=null}})
     }
     var attach by rememberSaveable { mutableStateOf(false) }
@@ -414,6 +450,7 @@ private fun Chat(vm: FieldModel, fix: Fix?, entries: List<DisplayEntry>, pending
         if (writable) item {
             Block {
                 Label("Taktik sohbet • Bekleyen işlem $pending")
+                if(vm.sync.meshOnly && !vm.sync.mesh.connected) Label("LoRa bağlantısı yok • SOS yerel kuyruğa alınır",Amber)
                 Btn("SOS • Acil çağrı") { confirm=vm.sync.room.value }
                 Field("Mesaj", text) { text = it.take(500) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -437,14 +474,19 @@ private fun Chat(vm: FieldModel, fix: Fix?, entries: List<DisplayEntry>, pending
             val id=e.packet.sosId
             val related=entries.filter { it.packet.sosId==id }
             val receipts=related.filter { it.row.kind=="receipt" }.map { it.packet.message }
-            val mesh="RADIO_SENT" in receipts || e.row.owner.startsWith("mesh")
+            val mesh="SENT_TO_RADIO" in receipts || "RADIO_SENT" in receipts || e.row.owner.startsWith("mesh")
             val cloud="FIREBASE_SENT" in receipts || (e.row.owner!="self" && !e.row.owner.startsWith("mesh"))
             val phase=sosPhase(related,mesh)
             val label=if (phase==SosPhase.QUEUED && cloud) "Komuta onayı bekleniyor" else phase.label
             Block {
                 Label("SOS • "+e.packet.profile.name+" • "+label,Amber)
                 Text(e.packet.message.orEmpty()+" • #"+id)
-                Label("Mesh "+(if(mesh)"✓" else "—")+" • Firebase "+(if(cloud)"✓" else "—")+" • "+stamp(e.row.time))
+                Label("Telsize aktarım "+(if(mesh)"✓" else "—")+" • Firebase "+(if(cloud)"✓" else "—")+" • "+stamp(e.row.time))
+                Label(when(e.packet.quality) {
+                    "NO_FIX" -> "GPS yok"
+                    "STALE" -> "Son konum • çağrı anında "+e.packet.ageSec+" sn eski"
+                    else -> "Konum • "+(e.packet.ageSec?.let { "$it sn" } ?: "yaş bilinmiyor")
+                })
                 e.packet.attached?.let { p -> Alt(dd(p)) { vm.lock(Pin("SOS",Kind.TEAM,p)) } }
             }
         }

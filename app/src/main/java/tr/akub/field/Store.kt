@@ -227,6 +227,7 @@ class FieldApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        if (!sync.meshOnly) com.google.firebase.FirebaseApp.initializeApp(this)
         sync.start()
         org.osmdroid.config.Configuration.getInstance().apply {
             userAgentValue = "MEB-AKUB/1.0 ($packageName)"

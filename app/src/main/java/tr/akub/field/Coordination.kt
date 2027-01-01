@@ -118,8 +118,11 @@ data class SecPatch(val code:String, val asr:Int, val triage:Triage, val state:S
 }
 
 enum class SosPhase(val label:String) {
-    CREATED("Oluşturuldu"), QUEUED("Kuyrukta"), RADIO_SENT("Telsize iletildi"),
+    CREATED("Oluşturuldu"), QUEUED("Kuyrukta"), SENT_TO_RADIO("Telsize aktarıldı"),
+    DELIVERED_TO_CMD("Komuta sistemine ulaştı"),
     ACKED_BY_CMD("Komuta aldı"), IN_PROGRESS("Müdahalede"), CLOSED("Kapandı")
+    ;
+    companion object { val RADIO_SENT = SENT_TO_RADIO } // legacy receipt
 }
 
 data class Packet(
@@ -133,6 +136,8 @@ data class Packet(
     val sec: SecPatch? = null,
     val sosId: String? = null,
     val phase: SosPhase? = null,
+    val quality: String? = null,
+    val ageSec: Long? = null,
 )
 
 const val ROOM_LIFE = 72L * 60 * 60 * 1000
@@ -357,6 +362,9 @@ abstract class CoordinationDao {
 
     @Query("SELECT * FROM Operation WHERE room=:room")
     abstract suspend fun operation(room: String): Operation?
+
+    @Query("SELECT * FROM Entry WHERE room=:room AND kind IN ('sos','sos_state') ORDER BY time")
+    abstract suspend fun incidents(room: String): List<Entry>
 
     @Query("SELECT * FROM Entry WHERE room=:room ORDER BY time DESC")
     abstract fun entries(room: String): Flow<List<Entry>>

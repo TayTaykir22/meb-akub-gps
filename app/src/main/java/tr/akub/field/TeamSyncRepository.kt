@@ -46,9 +46,9 @@ fun decode(row: Entry): DisplayEntry? =
                 require(p.site==null && p.sector==null && p.pin==null && p.location==null)
             }
             when (row.kind) {
-                "sos" -> require(p.message!!.length in 1..500 && p.attached!!.validPosition() && p.phase==null)
-                "sos_state" -> require(p.phase != null && p.phase >= SosPhase.ACKED_BY_CMD)
-                "receipt" -> require(row.owner=="radio" && p.message in listOf("CREATED","QUEUED","RADIO_SENT","FIREBASE_SENT"))
+                "sos" -> require(p.message!!.length in 1..500 && p.validFix() && p.phase==null)
+                "sos_state" -> require(p.phase != null && p.phase >= SosPhase.DELIVERED_TO_CMD)
+                "receipt" -> require(row.owner=="radio" && p.message in listOf("CREATED","QUEUED","SENT_TO_RADIO","RADIO_SENT","FIREBASE_SENT"))
                 "sec" -> require(p.sec!!.point.validPosition() && p.sec.asr in 1..4 &&
                     p.sec.code.matches(Regex("[A-Z]{1,3}-[1-9][0-9]{0,4}[a-z]?")))
                 "live" ->
@@ -150,12 +150,48 @@ class TeamSyncRepository(private val app: FieldApp) {
         get() = app.ops
 
     private val prefs = app.prefs
+    val transport = if(prefs.getString("transport",null)==Transport.LORA_MESH_ONLY.name)
+        Transport.LORA_MESH_ONLY else Transport.FIREBASE_ONLY
+    val meshOnly = transport==Transport.LORA_MESH_ONLY
+    fun channel(h:String)=prefs.getInt("channel."+h,0).coerceIn(0,7)
+    @Volatile private var latestFix: Pos?=null
+    private var checkpoint=0L
+    fun rememberFix(point:Pos) {
+        if(!point.validPosition() || point.time<=0) return
+        latestFix=point
+        // Keep the latest in memory and throttle flash writes during continuous GNSS.
+        if(point.time-checkpoint !in 0..14999) {
+            checkpoint=point.time
+            prefs.edit().putString("lastSosFix",json.toJson(point)).apply()
+        }
+    }
+    private fun lastFix()=latestFix ?: runCatching {
+        json.fromJson(prefs.getString("lastSosFix",null),Pos::class.java)
+    }.getOrNull()
+
+    private fun retryKey(row:Entry)="sos."+transport.name+"."+row.room+"."+row.key
+    private fun postpone(row:Entry) {
+        val key=retryKey(row)
+        val count=prefs.getInt(key,0)
+        prefs.edit().putInt(key,(count+1).coerceAtMost(4))
+            .putLong(key+".due",System.currentTimeMillis()+retrySosMs(count)).commit()
+    }
+    private suspend fun outstanding(h:String):List<Entry> {
+        val rows=dao.incidents(h)
+        val acked=rows.filter { it.kind=="sos_state" }.mapNotNull { decode(it)?.packet }
+            .filter { (it.phase ?: SosPhase.CREATED)>=SosPhase.ACKED_BY_CMD }.map { it.sosId }.toSet()
+        return rows.filter { it.owner=="self" && it.kind=="sos" && decode(it)?.packet?.sosId !in acked }
+    }
+    suspend fun sosDue(row:Entry):Boolean {
+        val wait=prefs.getLong(retryKey(row)+".due",0)-System.currentTimeMillis()
+        return wait !in 1..300000 && outstanding(row.room).any { it.key==row.key }
+    }
     private val mutex = Mutex()
     private val account by lazy {
         FirebaseApp.getApps(app).firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
     }
     val configured
-        get() = account != null
+        get() = !meshOnly && account != null
 
     private val auth by lazy { FirebaseAuth.getInstance(requireNotNull(account)) }
     private val store by lazy {
@@ -231,13 +267,13 @@ class TeamSyncRepository(private val app: FieldApp) {
                 json.toJson(Packet(packet.profile,message=action,sosId=id)),System.currentTimeMillis()))
     }
 
-    suspend fun sos(point:Pos, expectedRoom:String) {
-        require(System.currentTimeMillis()-point.time in 0..30000 && point.validPosition()) { "Güncel konum bekleniyor" }
+    suspend fun sos(point:Pos?, expectedRoom:String) {
+        val now=System.currentTimeMillis()
         val uuid = UUID.randomUUID().toString()
         app.db.withTransaction {
             require(expectedRoom==current.value)
-            stage(expectedRoom,"sos_"+uuid,"sos",Packet(profile.value,message="Acil",
-                attached=point,sosId=sha(uuid).take(16)))
+            stage(expectedRoom,"sos_"+uuid,"sos",
+                emergency(profile.value,sha(uuid).take(16),point ?: lastFix(),now),now)
         }
         schedule()
     }
@@ -335,7 +371,7 @@ class TeamSyncRepository(private val app: FieldApp) {
                 app.battery(),
             )
         )
-    val online = connectivity(app).stateIn(scope, SharingStarted.Eagerly, false)
+    val online = (if(meshOnly) flowOf(false) else connectivity(app)).stateIn(scope, SharingStarted.Eagerly, false)
     val sharing = MutableStateFlow(false)
     val notice = MutableStateFlow("")
     val liveStatus = MutableStateFlow("")
@@ -375,7 +411,7 @@ class TeamSyncRepository(private val app: FieldApp) {
             val old = prefs.getString("broadcastRoom", null)
             if (!old.isNullOrBlank() && !sharing.value) revoke(old)
             coordinator.start()
-            launch { watchSaved() }
+            if (!meshOnly) launch { watchSaved() }
             online.collect { coordinator.signal() }
         }
         WorkManager.getInstance(app)
@@ -740,7 +776,15 @@ class TeamSyncRepository(private val app: FieldApp) {
                         }
                         if (author == uid) dao.discard(h, row.key)
                         dao.put(row)
-                        if (row.kind=="sos") receipt(row,if (author.startsWith("mesh")) "RADIO_SENT" else "FIREBASE_SENT")
+                        if(row.kind=="sos") receipt(row,if(author.startsWith("mesh")) "SENT_TO_RADIO" else "FIREBASE_SENT")
+                        if(row.kind=="sos_state" && (decoded?.packet?.phase ?: SosPhase.CREATED)>=SosPhase.ACKED_BY_CMD) {
+                            dao.incidents(h).filter { it.owner=="self" && it.kind=="sos" &&
+                                decode(it)?.packet?.sosId==decoded?.packet?.sosId }.forEach {
+                                    dao.discard(h,it.key)
+                                    val key=retryKey(it)
+                                    prefs.edit().remove(key).remove(key+".due").apply()
+                                }
+                        }
                     }
                 }
                 false
@@ -984,9 +1028,23 @@ class TeamSyncRepository(private val app: FieldApp) {
             }
             val confirmed = dao.operation(h) ?: return@withTimeoutOrNull false
             if (!confirmed.writable()) return@withTimeoutOrNull true
+            var successful=true
+            // A committed immutable SOS is retried by checking the same document, never a new ID.
+            val retries=outstanding(h)
+            for(row in retries) {
+                if(dao.job(h,row.key)!=null || !sosDue(row) || blocked(row,uid,dao.marks(h))) continue
+                postpone(row)
+                try {
+                    publish(row,uid,confirmed)
+                } catch(e:Exception) {
+                    currentCoroutineContext().ensureActive()
+                    report(syncError(e))
+                    successful=false
+                }
+            }
             val ready = dao.ready(h, System.currentTimeMillis())
             for (p in ready) {
-                if (current.value != h || listening != h) break
+                if (current.value != h || listening != h) return@withTimeoutOrNull false
                 if (!dao.queued(h, p.key, p.revision)) continue
                 try {
                     val done = withTimeoutOrNull(6000) item@{
@@ -996,7 +1054,7 @@ class TeamSyncRepository(private val app: FieldApp) {
                             prefs.edit().remove("cloudLive.$h").apply()
                         } else {
                             val row = dao.entry(h, p.key)
-                            if (p.kind in listOf("sector","site") && (row == null || row.owner != "self" || blocked(row,uid,dao.marks(h))))
+                            if (p.kind in listOf("sector","site","sos") && (row == null || row.owner != "self" || blocked(row,uid,dao.marks(h))))
                                 throw RevisionConflict("Kayıt yok veya silme işareti var")
                             if (row != null && row.owner == "self" && !blocked(row, uid, dao.marks(h)) &&
                                 (p.kind != "live" || (sharing.value && System.currentTimeMillis() - row.time in -5000..25000))) {
@@ -1007,6 +1065,7 @@ class TeamSyncRepository(private val app: FieldApp) {
                                     row.copy(revision=1, conflictState="PENDING",updatedBy=uid) else row
                                 publish(attempt, uid, confirmed)
                                 confirm(h)
+                                if(row.kind=="sos") postpone(row)
                                 if (row.kind=="sos") app.db.withTransaction {
                                     if (dao.queued(h,p.key,p.revision)) {
                                         receipt(row,"FIREBASE_SENT")
@@ -1027,11 +1086,12 @@ class TeamSyncRepository(private val app: FieldApp) {
                     if (done == null) throw java.net.SocketTimeoutException()
                 } catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
+                    successful=false
                     defer(p, e)
                 }
             }
             if (ready.size == 64) coordinator.signal()
-            true
+            successful && dao.pending().none { it.room==h && it.failures>0 }
         } ?: false.also { report("Firebase • Zaman aşımı") }
     }
 
@@ -1088,7 +1148,7 @@ class TeamSyncRepository(private val app: FieldApp) {
     suspend fun flush(): Boolean =
         flushing.withLock {
             val h = current.value
-            if (dao.pending().any { it.kind == "leave" && it.room != h }) {
+            if (!meshOnly && dao.pending().any { it.kind == "leave" && it.room != h }) {
                 withTimeoutOrNull(7000) {
                     try {
                         departed()
@@ -1111,36 +1171,40 @@ class TeamSyncRepository(private val app: FieldApp) {
                 notice.value = "Arşiv • Salt okunur"
                 return@withLock true
             }
-            val via =
-                routeSync(
-                    { cloud(op) },
-                    {
-                        if (current.value != h || op.mode == null || dao.operation(h)?.writable() != true) return@routeSync false
-                        mesh.forward(
-                            op,
-                            dao.ready(h, System.currentTimeMillis())
-                                .mapNotNull { dao.entry(h, it.key) },
-                            sharing.value,
-                            onSent = { row ->
-                                if (row.kind=="sos") app.db.withTransaction {
-                                    if (dao.entry(h,row.key)!=null) receipt(row,"RADIO_SENT")
-                                }
-                            },
-                        ) {
-                            mutex.withLock { if (current.value == h) apply(h, op.memberUid.orEmpty(), emptyList(), it) }
-                        }
-                    },
-                    ::report,
-                )
-            if (h != current.value) return@withLock true
-            mutex.withLock { if (current.value == h && via != Pathway.CLOUD) unlisten() }
-            if (via == Pathway.CLOUD || op.mode == null) mesh.close()
-            // An idle receive-only session is a link, never a delivery receipt.
-            route.value = if (via==Pathway.OFF && mesh.connected) Pathway.MESH else via
-            notice.value = if (via==Pathway.OFF && mesh.connected) "LoRa • Dinlemede"
-                else if (via != Pathway.CLOUD && op.mode == null) "QR daveti • Yerel kayıt • Firebase onayı bekleniyor" else via.title
-            dao.pending().none { it.nextAttemptMs >= 0 && (it.room == h || it.kind == "leave") }
+            val via=routeSync(transport,{cloud(op)},{sendMesh(op)},::report)
+            if(current.value!=h) return@withLock false
+            route.value=if(meshOnly && mesh.connected) Pathway.MESH else via
+            notice.value=when {
+                via==Pathway.CLOUD -> "Firebase"
+                via==Pathway.MESH -> "Telsize aktarıldı"
+                !meshOnly -> "Firebase • Kuyruk bekliyor"
+                mesh.connected -> "LoRa • Dinlemede"
+                else -> "LoRa • Bağlantı bekleniyor"
+            }
+            if(outstanding(h).isNotEmpty()) return@withLock false
+            if(meshOnly) mesh.connected else via==Pathway.CLOUD &&
+                dao.pending().none { it.nextAttemptMs>=0 && (it.room==h || it.kind=="leave") }
         }
+
+    private suspend fun sendMesh(op:Operation):Boolean {
+        val h=op.room
+        if(!meshOnly || current.value!=h || !op.active(h,userId())) return false
+        val marks=dao.marks(h)
+        val alarms=outstanding(h).filterNot { blocked(it,userId().orEmpty(),marks) }
+        val other=dao.ready(h,System.currentTimeMillis()).filter { it.kind!="sos" }
+            .mapNotNull { dao.entry(h,it.key) }.filter { it.owner=="self" && !blocked(it,userId().orEmpty(),marks) }
+        val sent=mesh.forward(op,alarms+other,sharing.value,onSent={ row ->
+            if(row.kind=="sos") {
+                postpone(row)
+                app.db.withTransaction {
+                    if(dao.entry(h,row.key)!=null) receipt(row,"SENT_TO_RADIO")
+                }
+            }
+        }) { received ->
+            mutex.withLock { if(current.value==h) apply(h,op.memberUid.orEmpty(),emptyList(),received) }
+        }
+        return current.value==h && sent
+    }
 
     suspend fun broadcast(id: String, b: Broadcast): Boolean {
         if (!sharing.value || current.value != id || !active()) return false

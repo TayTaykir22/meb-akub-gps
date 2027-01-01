@@ -188,3 +188,13 @@ test("shared metric grid and tile failover",()=>{
   assert.equal(fallbackLayer("osm",true,1,4),"osm");
   assert.equal(symbol("__proto__"),undefined);
 });
+
+import { openIncidents } from "../src/incidents.ts";
+test("SOS sırası, teslim, onay ve kapanış birbirinden bağımsız",()=>{
+  const rows=[1,2,3,4,5].map(id=>({id,kind:"SOS",ts:id}));
+  const audit=["ACKED_BY_CMD","IN_PROGRESS","CLOSED","DELIVERED_TO_CMD","RADIO_SENT"]
+      .map((action,i)=>({action,event:i+1}));
+  const queue=openIncidents(rows,audit);
+  assert.deepEqual(queue.map(x=>x.e.id),[4,5,1,2]);
+  assert.deepEqual(queue.map(x=>x.step),[0,0,1,2]);
+});

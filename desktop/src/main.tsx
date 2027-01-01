@@ -1,3 +1,4 @@
+import { openIncidents } from "./incidents";
 import { compactHistory } from "./history";
 import { MasterBar } from "./Master";
 import { themeVars } from "./insaragTheme";
@@ -57,6 +58,26 @@ function alarm() {
     o.stop(audio.currentTime + i * 0.34 + 0.21);
   }
 }
+function TransportLock({s}:{s:Snapshot}) {
+  const radio=s.transport==="LORA_MESH_ONLY";
+  const [open,ask]=useState(false);
+  const [failure,fail]=useState("");
+  const mode=radio?"FIREBASE_ONLY":"LORA_MESH_ONLY";
+  return <>
+    <button onClick={()=>ask(true)} title="Bağlantıyı değiştir">
+      <Radio/> Kilitli • {radio?"LoRa Mesh":"Firebase"}
+    </button>
+    {open && <div className="veil"><article role="dialog" aria-modal="true" className="dialog">
+      <h2>Yalnız {radio?"Firebase":"LoRa Mesh"} kullanılsın mı?</h2>
+      <p>Komuta merkezi yeniden başlatılacak. Önceki kanalın bekleyen iletileri duraklar. Açık SOS çağrılarını ve diğer cihazların kanalını kontrol edin.</p>
+      {!radio && <p>Çevrimdışı komuta için önceden yetki alın. Yetki olmadan SOS alınır, onay gönderilemez.</p>}
+      {failure && <p role="alert">{failure}</p>}
+      <button onClick={()=>ask(false)}>Vazgeç</button>
+      <button onClick={()=>invoke("lock_transport",{mode,confirmed:true}).catch(e=>fail(String(e)))}>Onayla ve yeniden başlat</button>
+    </article></div>}
+  </>
+}
+
 function Lobby({
   s,
   rooms,
@@ -91,10 +112,11 @@ function Lobby({
               Yerel haritalar, LoRa telsiz ağı ve ekip haberleşmesi tek ekranda.
             </p>
           </div>
+          <TransportLock s={s}/>
           <details>
             <summary>Saha hazırlık kontrolü</summary>
             <p>Harita • {s.tile ? "Yerel arşiv seçili" : "Yerel arşiv seçilmedi"}</p>
-            <p>USB • {s.ports?.length || 0} bağlantı noktası</p>
+            {s.transport==="LORA_MESH_ONLY" && <p>USB • {s.ports?.length || 0} bağlantı noktası</p>}
             {["Oda kodu ve mod doğrulandı","Harita kapsamı ve telsiz kanalı kontrol edildi","Güç ve yedek pil hazır"].map(t=><label key={t}><input type="checkbox"/> {t}</label>)}
           </details>
           <MasterBar s={s} />
@@ -214,7 +236,7 @@ function Dashboard({
     [focus, go] = useState<Point>(),
     [action, manage] = useState<"close" | "extend">(),
     [sending, busy] = useState(false),
-    [bridge, ask] = useState(false);
+    [muted, mute] = useState("");
   useEffect(() => {
     const timer = setInterval(() => tick(Date.now()), 1000);
     return () => clearInterval(timer);
@@ -223,7 +245,7 @@ function Dashboard({
     const del = new Set(
       s.audit.filter((a) => a.action === "DELETE").map((a) => a.event),
     );
-    const seen = new Set(s.audit.filter(a => ["ACK","ACKED_BY_CMD","IN_PROGRESS","CLOSED"].includes(a.action)).map((a) => a.event));
+    const seen = new Set(s.audit.filter(a=>a.action==="CLOSED").map(a=>a.event));
     const events = s.events
       .filter((e) => !del.has(e.id))
       .sort((a, b) => a.ts - b.ts || a.id - b.id);
@@ -234,14 +256,16 @@ function Dashboard({
       items: latest(events),
     };
   }, [s.events, s.audit, s.links]);
-  const sos = alarms.at(-1);
-  useEffect(() => {
-    if (sos) {
-      alarm();
-      const t = setInterval(alarm, 6000);
-      return () => clearInterval(t);
-    }
-  }, [sos?.id]);
+  const radio=s.transport==="LORA_MESH_ONLY";
+  const trusted=(s.commandUntil??0)>now;
+  const queue=useMemo(()=>openIncidents(alarms,s.audit),[alarms,s.audit]);
+  const ringing=queue.filter(i=>!i.step).map(i=>i.e.id).join(",");
+  useEffect(()=>{
+    if (!ringing || muted===ringing) return;
+    alarm();
+    const timer=setInterval(alarm,6000);
+    return ()=> clearInterval(timer);
+  },[ringing,muted]);
   const config = (key: string, value: any) => run("config", { key, value });
   const select = (t: string) => {
     setPoints([]);
@@ -265,7 +289,9 @@ function Dashboard({
           </div>
           <div className={"status " + (s.mesh || s.cloud ? "green" : "yellow")}>
             <i />
-            <div>{states[s.state]}<small className="confirmed">Son Firebase onayı • {s.confirmed ? new Date(s.confirmed).toLocaleString("tr-TR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}) : "—"}</small></div>
+            <div>{states[s.state]}<small className="confirmed">{radio ?
+              (trusted?"Komuta yetkisi • "+time(s.commandUntil!):"Yalnız alım • Komuta yetkisi yok") :
+              "Son Firebase onayı • "+(s.confirmed ? new Date(s.confirmed).toLocaleString("tr-TR") : "—")}</small></div>
           </div>
           <button className="clock" onClick={() => clock(!utc)}>
             <Clock3 />
@@ -277,6 +303,8 @@ function Dashboard({
           </button>
         </header>
         <nav>
+          <TransportLock s={s}/>
+          {radio && <>
           <span className={s.mesh ? "green" : ""}>
             <Usb />
             Solar Node P1-Pro
@@ -302,17 +330,12 @@ function Dashboard({
               </option>
             ))}
           </select>
-          <span role="status"><Cloud className={s.cloud ? "green" : ""} /> Firebase • {s.cloud ? "Bağlı" : s.cloudError || r.expires <= now ? "Bağlantı yok" : "Bağlanıyor…"}</span>
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={r.bridge}
-              onChange={(e) =>
-                e.target.checked ? ask(true) : config("bridge", false)
-              }
-            />
-            Bulut Köprüsü
-          </label>
+          </>}
+          {!radio && <span role="status"><Cloud className={s.cloud ? "green" : ""} /> Firebase • {s.cloud ? "Bağlı" : s.cloudError || r.expires <= now ? "Bağlantı yok" : "Bağlanıyor…"}</span>}
+          {(!radio || trusted) && <button onClick={()=>{
+            if(window.confirm(trusted?"Bu odanın çevrimdışı komuta yetkisi iptal edilsin mi?":"Firebase cihaz ve oda yetkisi doğrulanarak 12 saatlik çevrimdışı komuta izni alınsın mı?"))
+              run("command_trust",{enable:!trusted,confirmed:true})
+          }}>{trusted?"Çevrimdışı yetkiyi iptal et":"LoRa yetkisi al"}</button>}
           <button title="Alarm sesini dene" onClick={alarm}>
             <Volume2 />
           </button>
@@ -320,9 +343,8 @@ function Dashboard({
             <ShieldCheck />
             {s.queued} bekliyor
           </span>
-          {r.mode === "DRILL" && r.expires > 0 &&
-            <button onClick={() => manage("extend")}>Süreyi uzat</button>}
-          {r.expires > now && <button onClick={() => manage("close")}>Arşivle</button>}
+          {!radio && r.mode==="DRILL" && r.expires>0 && <button onClick={()=>manage("extend")}>Süreyi uzat</button>}
+          {!radio && r.expires>now && <button onClick={()=>manage("close")}>Arşivle</button>}
           <MasterBar s={s} />
         </nav>
         {(r.expires <= now || s.meshError || s.cloudError || s.grantWarning || s.invalidWarning) && (
@@ -335,27 +357,28 @@ function Dashboard({
             )}
           </div>
         )}
-        {sos && (
-          <div className="alarm">
-            <Siren />
-            SOS ({alarms.length}) • {String(sos.data.name || sos.sender)} •{" "}
-            {time(sos.ts)} <strong>{String(sos.data.text)}</strong>
-            <button onClick={() => jump(sos.data as Point)}>
-              Haritada Gör
-            </button>
-            <button
-              onClick={() =>
-                run("audit", {
-                  id: sos.id,
-                  action: "ACK",
-                  reason: "Komuta alarmı aldı",
-                })
-              }
-            >
-              Alarmı Onayla
-            </button>
+        {radio && <div className="warning">{s.channelWarning || "LoRa • Telefon, merkez ve telsiz aynı kanalda olmalı • Kanal "+r.channel+" • Eşleşme sahada doğrulanmalı"}</div>}
+        {queue.length>0 && <section className="sos-queue" aria-label="Açık SOS çağrıları">
+          <div className="alarm"><Siren/> SOS ({queue.length})
+            {ringing && <button onClick={()=>mute(muted===ringing?"":ringing)}>{muted===ringing?"Sesi aç":"Sesi sustur"}</button>}
           </div>
-        )}
+          {queue.map(({e,step,label})=>{
+            const elapsed=Math.max(0,Math.floor((now-e.ts)/1000));
+            const age=typeof e.data.ageSec==="number"?elapsed+e.data.ageSec:null;
+            const loc=point(e.data);
+            return <div key={e.id} className="alarm">
+              <strong>{String(e.data.name||e.sender)} • {label} • {Math.floor(elapsed/60)} dk {elapsed%60} sn • {String(e.data.text)}</strong>
+              {loc?<button onClick={()=>jump(e.data as Point)}>
+                {age===null?"Son konum • yaş bilinmiyor":age>15?"Eski GPS • "+age+" sn":"GPS • "+age+" sn"}
+                {" • "+Number(e.data.lat).toFixed(5)+", "+Number(e.data.lon).toFixed(5)}
+              </button>:<b>GPS yok • Konumsuz SOS</b>}
+              <button disabled={radio&&!trusted} onClick={()=>{
+                if(step!==2 || window.confirm("Bu çağrı kapatılsın mı? "+String(e.data.name||e.sender)))
+                  run("audit",{id:e.id,action:["ACK","IN_PROGRESS","CLOSED"][step],reason:"Komuta SOS"});
+              }}>{["Alarmı Onayla","Müdahaleye başla","Çağrıyı kapat"][step]}</button>
+            </div>
+          })}
+        </section>}
       </div>
       <Team
         {...common}
@@ -418,34 +441,6 @@ function Dashboard({
               <button className="primary" disabled={sending}>{action === "close" ? "Kalıcı olarak arşivle" : "Uzat"}</button>
             </div>
           </form>
-        </div>
-      )}
-      {bridge && (
-        <div className="veil">
-          <article className="dialog">
-            <h2>
-              <Radio />
-              Bulut Köprüsü
-            </h2>
-            <p>
-              Bu odada bundan sonra alınan telsiz konumları, sensörler ve
-              mesajlar Firebase kuyruğuna girer. Eşitleme açıldığında ekip
-              üyeleri bunları görebilir. Daha önce beklemeye alınan yayınlar da
-              devam eder.
-            </p>
-            <div className="row">
-              <button onClick={() => ask(false)}>Vazgeç</button>
-              <button
-                className="primary"
-                onClick={() => {
-                  config("bridge", true);
-                  ask(false);
-                }}
-              >
-                Köprüyü Aç
-              </button>
-            </div>
-          </article>
         </div>
       )}
     </main>

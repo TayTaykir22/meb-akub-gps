@@ -236,6 +236,7 @@ export default function TacticalMap({
   }, [focus]);
   useEffect(() => {
     miss(false);
+    if (s.transport==="LORA_MESH_ONLY" && layer!=="local") {setLayer("local"); return;}
     if (layer === "local" && !s.tile) return;
     const m = map.current!;
     if (layer === "local" && !fallback && s.tileCenter && centered.current !== s.tile + rev && (rev || !s.room.base)) {
@@ -279,7 +280,7 @@ export default function TacticalMap({
       tiles.off("load");
       tiles.remove();
     };
-  }, [layer, s.tile, rev]);
+  }, [layer, s.tile, rev, s.transport]);
   const freshness = people.map((p) => Number(offline(p, now))).join("");
   useEffect(() => {
     const m = map.current!,
@@ -452,6 +453,7 @@ export default function TacticalMap({
       <div className="tools">
         <select
           aria-label="Harita kaynağı"
+          disabled={s.transport==="LORA_MESH_ONLY"}
           value={layer}
           onChange={(e) => {dropped(false); setLayer(e.target.value)}}
         >

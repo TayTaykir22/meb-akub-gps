@@ -418,6 +418,7 @@ export function Desk({
   const bytes = new TextEncoder().encode(text).length;
   const sosBody = {
     ...points[0],
+    quality: points[0] ? undefined : "NO_FIX",
     name: "Komuta",
     role: "Lider",
     text: msg.trim() || "Acil destek",
@@ -466,7 +467,7 @@ export function Desk({
                 <MessagesSquare />
                 Henüz mesaj yok
                 <small>
-                  LoRa ve Firebase mesajları burada bir araya gelir.
+                  Seçili bağlantıdan gelen iletiler burada görünür.
                 </small>
               </div>
             )}
@@ -487,11 +488,10 @@ export function Desk({
                   {e.kind==="SOS" && (()=>{
                     const has=(action:string)=>s.audit.some(a=>a.event===e.id && a.action===action);
                     const ack=has("ACKED_BY_CMD")||has("ACK")||has("IN_PROGRESS");
-                    const next=has("IN_PROGRESS")?"CLOSED":"IN_PROGRESS";
                     return <div>
                       <small>#{String(e.data.sosId ?? e.id)} • {has("CLOSED")?"Kapandı":has("IN_PROGRESS")?"Müdahalede":ack?"Komuta aldı":"Onay bekliyor"}</small>
-                      <small>Mesh {has("RADIO_SENT")?"✓":"—"} · Firebase {has("FIREBASE_SENT")?"✓":"—"}</small>
-                      {ack && !has("CLOSED") && <button onClick={()=>run("audit",{id:e.id,action:next,reason:"Komuta SOS"})}>{next==="CLOSED"?"Çağrıyı kapat":"Müdahaleye başla"}</button>}
+                      <small>Mesh {(has("SENT_TO_RADIO")||has("RADIO_SENT"))?"✓":"—"} · Firebase {has("FIREBASE_SENT")?"✓":"—"}</small>
+                      {!point(e.data) && <small>Konumsuz SOS</small>}
                     </div>
                   })()}
                 </div>
@@ -507,7 +507,7 @@ export function Desk({
             className="compose"
             onSubmit={(e) => {
               e.preventDefault();
-              if (emergency && points[0]) add("SOS", sosBody);
+              if (emergency) add("SOS", sosBody);
               else if (!emergency && msg.trim()) add("MSG", { text });
             }}
           >
@@ -534,7 +534,7 @@ export function Desk({
             <input
               ref={composer}
               value={msg}
-              placeholder={emergency ? "Acil destek" : "Tüm ekibe mesaj…"}
+              placeholder={emergency ? (points[0] ? "Acil destek" : "Konumsuz SOS") : "Tüm ekibe mesaj…"}
               onChange={(e) => write(e.target.value)}
             />
             <div className="row">
@@ -549,7 +549,7 @@ export function Desk({
               <button
                 className="primary"
                 disabled={
-                  bytes > max || (emergency ? !points.length : !msg.trim())
+                  bytes > max || (!emergency && !msg.trim())
                 }
               >
                 <Send />
@@ -809,7 +809,7 @@ export function Desk({
             .map((a) => (
               <article key={a.event + a.action}>
                 #{a.event} •{" "}
-                {a.action === "DELETE" ? "Kaldırıldı" : ({ACK:"Alarm alındı",ACKED_BY_CMD:"Komuta aldı",IN_PROGRESS:"Müdahalede",CLOSED:"Kapandı",RADIO_SENT:"Telsize iletildi",FIREBASE_SENT:"Firebase onayı",CREATED:"Oluşturuldu",QUEUED:"Kuyrukta"} as Record<string,string>)[a.action]}
+                {a.action === "DELETE" ? "Kaldırıldı" : ({ACK:"Alarm alındı",ACKED_BY_CMD:"Komuta aldı",IN_PROGRESS:"Müdahalede",CLOSED:"Kapandı",RADIO_SENT:"Telsize aktarıldı",SENT_TO_RADIO:"Telsize aktarıldı",DELIVERED_TO_CMD:"Komutaya ulaştı",FIREBASE_SENT:"Firebase onayı",CREATED:"Oluşturuldu",QUEUED:"Kuyrukta"} as Record<string,string>)[a.action]}
                 <small>
                   {new Date(a.ts).toLocaleString("tr-TR")} • {a.actor}
                 </small>

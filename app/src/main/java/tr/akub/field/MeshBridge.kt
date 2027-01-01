@@ -43,8 +43,15 @@ internal fun compact(op: Operation, row: Entry): ByteArray? {
     val (kind, parts) =
         when {
             row.kind == "sos" -> {
-                val point = p.attached ?: return null
-                val parts = listOf(person.name, person.role, coord(point.lat), coord(point.lon), "Acil", p.sosId!!)
+                val point = p.attached
+                val quality=when(p.quality) {
+                    "NO_FIX" -> listOf("N")
+                    "STALE" -> listOf("S"+p.ageSec)
+                    "FRESH" -> listOf("F"+p.ageSec)
+                    else -> emptyList()
+                }
+                val parts = listOf(person.name,person.role,point?.let {coord(it.lat)} ?: "-",
+                    point?.let {coord(it.lon)} ?: "-","Acil",p.sosId!!)+quality
                 return radioFrame("SOS",op.room,who,row.time/1000,parts)
                     ?: radioFrame("SOS",op.room,who,row.time/1000,listOf(who,"SAR")+parts.drop(2))
             }
@@ -58,7 +65,7 @@ internal fun compact(op: Operation, row: Entry): ByteArray? {
                         coord(site.point.lon),
                         site.state.name,
                     )
-            gps != null ->
+            gps != null && op.mode != null ->
                 "LOC" to
                     listOf(
                         person.name,
@@ -89,16 +96,18 @@ private fun varint(value: Int): ByteArray {
 
 private fun field(tag: Int, data: ByteArray) = byteArrayOf(tag.toByte()) + varint(data.size) + data
 
-internal fun toRadio(payload: ByteArray): ByteArray {
+internal fun toRadio(payload: ByteArray, channel:Int=0, packetId:ByteArray?=null): ByteArray {
+    require(channel in 0..7)
+    val channelField=if(channel==0) byteArrayOf() else byteArrayOf(24,channel.toByte())
     val data = byteArrayOf(8) + varint(256) + field(18, payload)
-    val id = digest(String(payload, Charsets.UTF_8)).copyOf(4)
-    return field(10, byteArrayOf(21, -1, -1, -1, -1) + field(34, data) + byteArrayOf(53) + id)
+    val id = packetId ?: digest(String(payload, Charsets.UTF_8)).copyOf(4)
+    return field(10, byteArrayOf(21, -1, -1, -1, -1) + channelField + field(34, data) + byteArrayOf(53) + id)
 }
 
 @SuppressLint("MissingPermission")
 class MeshBridge(private val app: FieldApp) {
     private val adapter
-        get() = app.getSystemService(BluetoothManager::class.java)?.adapter
+        get() = if(app.sync.meshOnly) app.getSystemService(BluetoothManager::class.java)?.adapter else null
 
     private val sent = mutableMapOf<String, Long>()
     @Volatile private var link: BluetoothGatt? = null
@@ -128,6 +137,9 @@ class MeshBridge(private val app: FieldApp) {
     @Volatile private var ready = false
     val connected get() = ready && link != null
     private var mtu = 23
+    private val channels = mutableMapOf<Int,Boolean>()
+    private var busyUntil = 0L
+    private var ownNode:Int?=null
     private var events = Channel<Int>(8)
 
     private suspend fun connect(address: String): BluetoothGatt {
@@ -138,6 +150,8 @@ class MeshBridge(private val app: FieldApp) {
             }
         close()
         ready = false
+        channels.clear()
+        ownNode=null
         val chan = Channel<Int>(8)
         events = chan
         val callback =
@@ -205,22 +219,44 @@ class MeshBridge(private val app: FieldApp) {
         onSent: suspend (Entry) -> Unit,
         incoming: suspend (List<Entry>) -> Unit,
     ): Boolean {
+        if(!app.sync.meshOnly) return false
+        val channel=app.sync.channel(op.room)
         val address = app.prefs.getString("meshDevice", "").orEmpty()
         if (address.isEmpty()) return false
         return try {
             withTimeout(9000) {
                 val g = connect(address)
                 val read = g.getService(service).getCharacteristic(from)
-                val peers = meshPeers(app.prefs.getString("peers."+op.room,"").orEmpty())
+                val grant=app.prefs.getLong("cmd."+op.room,0)
+                val trusted=trustedSince(grant,System.currentTimeMillis())
+                val peers=meshPeers(app.prefs.getString("peers."+op.room,"").orEmpty()).mapValues {
+                    if(trusted) it.value else it.value.removeSuffix(":cmd")
+                }
                 val frames = mutableListOf<Entry>()
                 for (i in 1..12) {
                     check(g.readCharacteristic(read) && events.receive() == 5)
                     if (received.isEmpty()) break
-                    fromRadio(received, op, peers)?.let { frames.add(it) }
+                    radioChannel(received)?.let { (index,enabled) -> channels[index]=enabled }
+                    localNode(received)?.let { ownNode=it }
+                    if (radioBackpressure(received,ownNode)) busyUntil=SystemClock.elapsedRealtime()+30000
+                    fromRadio(received,op,peers,channel,app.sync::report)?.let { frames.add(it) }
                 }
+                if (app.sync.room.value!=op.room || channel!=app.sync.channel(op.room) || g!==link) return@withTimeout false
+                if (!trustedSince(grant,System.currentTimeMillis()) || grant!=app.prefs.getLong("cmd."+op.room,0))
+                    frames.removeAll { it.kind=="sos_state" }
                 if (frames.isNotEmpty()) incoming(frames)
+                if (channels[channel]==false) {
+                    app.sync.report("LoRa kanalı uyuşmuyor • Telsizde $channel kapalı")
+                    return@withTimeout false
+                }
+                if (SystemClock.elapsedRealtime()<busyUntil) {
+                    app.sync.report("Telsiz veya kanal yoğun • Gönderim bekliyor")
+                    return@withTimeout false
+                }
                 val now = SystemClock.elapsedRealtime()
                 if (last != 0L && now - last < 15000) return@withTimeout false
+                val wall=System.currentTimeMillis()
+                if (wall-app.prefs.getLong("lastMeshTx",0) in 0..14999) return@withTimeout false
                 sent.entries.removeAll { now - it.value > 180000 }
                 for (row in rows.sortedWith(compareByDescending<Entry> { it.kind=="sos" }.thenByDescending { queuePriority(it) }.thenBy { it.kind=="live" })) {
                     if (
@@ -230,14 +266,20 @@ class MeshBridge(private val app: FieldApp) {
                         continue
                     val data = compact(op, row)?.takeIf { it.isNotEmpty() } ?: continue
                     val k = eventKey(op.room, row.key, row.time)
-                    if (k in sent) continue
-                    val bytes = toRadio(data)
-                    if (bytes.size > mtu - 3) continue
+                    if (row.kind!="sos" && k in sent) continue
+                    if(row.kind=="sos" && !app.sync.sosDue(row)) continue
+                    val bytes = toRadio(data,channel,if(row.kind=="sos") kotlin.random.Random.nextBytes(4) else null)
+                    if (bytes.size > mtu - 3) {
+                        app.sync.report("LoRa paketi MTU sınırını aşıyor • "+row.kind)
+                        continue
+                    }
+                    if (g!==link || channel!=app.sync.channel(op.room) || app.sync.room.value!=op.room) return@withTimeout false
                     val ch = g.getService(service).getCharacteristic(to)
                     ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     ch.value = bytes
                     check(g.writeCharacteristic(ch) && events.receive() == 4)
                     last = now
+                    app.prefs.edit().putLong("lastMeshTx",System.currentTimeMillis()).apply()
                     sent[k] = now
                     onSent(row)
                     return@withTimeout true
@@ -247,6 +289,7 @@ class MeshBridge(private val app: FieldApp) {
         } catch (e: Exception) {
             close()
             currentCoroutineContext().ensureActive()
+            app.sync.report("LoRa bağlantı hatası • "+e.javaClass.simpleName)
             false
         }
     }

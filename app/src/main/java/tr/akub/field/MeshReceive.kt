@@ -38,6 +38,30 @@ private fun protobuf(bytes: ByteArray, tag: Int): ByteArray? {
     return null
 }
 
+// FromRadio.channel (10), Channel.index (1) and role (3). Omitted scalars are zero.
+internal fun radioChannel(bytes:ByteArray):Pair<Int,Boolean>? = runCatching {
+    val c=protobuf(bytes,82) ?: return null
+    val index=protobuf(c,8)?.decodeToString()?.toInt() ?: 0
+    require(index in 0..7)
+    index to (protobuf(c,24)?.decodeToString()?.toInt() in 1..2)
+}.getOrNull()
+
+internal fun localNode(bytes:ByteArray):Int? = runCatching {
+    protobuf(bytes,26)?.let { protobuf(it,8)?.decodeToString()?.toInt() }
+}.getOrNull()
+
+internal fun radioBackpressure(bytes:ByteArray, own:Int?=null):Boolean = runCatching {
+    // Local QueueStatus.free, or our own NodeInfo airtime metrics.
+    protobuf(bytes,90)?.let { return (protobuf(it,16)?.decodeToString()?.toInt() ?: 0)==0 }
+    val info=protobuf(bytes,34) ?: return false
+    if (own==null || protobuf(info,8)?.decodeToString()?.toInt()!=own) return false
+    val metrics=protobuf(info,50) ?: return false
+    fun value(tag:Int)=protobuf(metrics,tag)?.let {
+        java.nio.ByteBuffer.wrap(it).order(java.nio.ByteOrder.LITTLE_ENDIAN).float
+    } ?: 0f
+    value(29)>50f || value(37)>5f
+}.getOrDefault(false)
+
 internal fun meshPeers(value:String): Map<String,String> {
     if (value.isBlank()) return emptyMap()
     val peers = mutableMapOf<String,String>()
@@ -50,14 +74,15 @@ internal fun meshPeers(value:String): Map<String,String> {
     return peers
 }
 
-internal fun fromRadio(bytes: ByteArray, op: Operation, peers:Map<String,String> = emptyMap()): Entry? =
+internal fun fromRadio(bytes: ByteArray, op: Operation, peers:Map<String,String> = emptyMap(),
+    channel:Int=0, mismatch:(String)->Unit={}): Entry? =
     runCatching {
             val mesh = protobuf(bytes, 18) ?: return null
-            if (
-                protobuf(mesh, 24)?.decodeToString()?.toInt() != null &&
-                    protobuf(mesh, 24)?.decodeToString() != "0"
-            )
+            val actual=protobuf(mesh,24)?.decodeToString()?.toInt() ?: 0
+            if (actual!=channel) {
+                mismatch("LoRa kanalı uyuşmuyor • Beklenen $channel, alınan $actual")
                 return null
+            }
             val node = "!" + (protobuf(mesh,13) ?: return null).reversed().joinToString("") { "%02x".format(it) }
             val peer = peers[node] ?: return null
             val data = protobuf(mesh, 34) ?: return null
@@ -89,16 +114,25 @@ internal fun fromRadio(bytes: ByteArray, op: Operation, peers:Map<String,String>
                         Packet(profile, message = s[5])
                     }
                     "SOS" -> {
-                        require(s.size in 11..12)
-                        Packet(
-                            profile.copy(name = s[5]),
-                            message = s[9],
-                            sosId = if (s.size==12) s[10] else sha(wire).take(16),
-                            attached = pos(7),
-                        )
+                        require(s.size in 11..13)
+                        val q=if(s.size==13) s[11] else null
+                        val age=q?.takeUnless { it=="N" }?.drop(1)?.toLong()
+                        require(age==null || age in 0..t/1000)
+                        val quality=when(q?.first()) {
+                            null -> null
+                            'F' -> "FRESH"
+                            'S' -> "STALE"
+                            'N' -> { require(q=="N" && s[7]=="-" && s[8]=="-"); "NO_FIX" }
+                            else -> error("GPS türü")
+                        }
+                        Packet(profile.copy(name=s[5]),message=s[9],
+                            sosId=if(s.size>=12) s[10] else sha(wire).take(16),
+                            attached=if(q=="N") null else pos(7).copy(time=t-(age?:0)*1000),
+                            quality=quality,ageSec=age)
                     }
                     "SACK" -> {
                         require(s.size==8 && peer.endsWith(":cmd"))
+                        require(System.currentTimeMillis()-t in -300000L..TRUST_MS)
                         Packet(profile,sosId=s[5],phase=SosPhase.valueOf(s[6]))
                     }
                     "SEC" -> {

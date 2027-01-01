@@ -58,7 +58,7 @@ class Telemetry(private val app: FieldApp) {
     private val cm = app.getSystemService(ConnectivityManager::class.java)
 
     private fun connected() =
-        cm.getNetworkCapabilities(cm.activeNetwork)
+        !app.sync.meshOnly && cm.getNetworkCapabilities(cm.activeNetwork)
             ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -79,7 +79,7 @@ class Telemetry(private val app: FieldApp) {
             val lm = app.getSystemService(LocationManager::class.java)
             val loop = Looper.getMainLooper()
             val fused =
-                runCatching { LocationServices.getFusedLocationProviderClient(app) }.getOrNull()
+                if(app.sync.meshOnly) null else runCatching { LocationServices.getFusedLocationProviderClient(app) }.getOrNull()
             var last = -1L
             fun accept(l: Location, raw: Boolean) {
                 val t = l.elapsedRealtimeNanos / 1000000
@@ -90,9 +90,11 @@ class Telemetry(private val app: FieldApp) {
                 )
                     return
                 last = t
+                val point=Pos(l.latitude,l.longitude,l.altitude.takeIf { l.hasAltitude() },l.time)
+                app.sync.rememberFix(point)
                 trySend(
                     Fix(
-                        Pos(l.latitude, l.longitude, l.altitude.takeIf { l.hasAltitude() }, l.time),
+                        point,
                         t,
                         l.accuracy.takeIf { l.hasAccuracy() },
                         l.verticalAccuracyMeters.takeIf { l.hasVerticalAccuracy() },
