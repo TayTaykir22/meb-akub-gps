@@ -155,6 +155,7 @@ function Lobby({
           </div>
           {!create && (
             <SavedRooms
+              localOnly={s.transport === "LORA_MESH_ONLY"}
               rooms={rooms}
               code={code}
               select={(savedCode, savedMode) => {

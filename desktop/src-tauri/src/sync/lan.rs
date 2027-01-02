@@ -46,7 +46,7 @@ fn submit(c: &mut Connection, h: &str, uid: &str, v: &V) -> Result<()> {
 fn exchange(c: &mut Connection, h: &str, q: &V) -> Result<V> {
     let uid = string(&q["uid"])?;
     ensure!(regex::Regex::new("^[A-Za-z0-9]{8,64}$")?.is_match(uid));
-    let marks=c.prepare("SELECT entity_type,entity_id,deleted_at_ms FROM sync_deletions WHERE room_hash=?")?.query_map([h],|r|Ok(json!({"room":h,"type":r.get::<_,String>(0)?,"entity":r.get::<_,String>(1)?,"deleted_at_ms":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let marks=c.prepare("SELECT entity_type,entity_id,deleted_at_ms FROM sync_deletions WHERE room_hash=? AND firebase_path!='local-only'")?.query_map([h],|r|Ok(json!({"room":h,"type":r.get::<_,String>(0)?,"entity":r.get::<_,String>(1)?,"deleted_at_ms":r.get::<_,i64>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     if marks
         .iter()
         .any(|m| m["type"] == "room" || m["type"] == "member" && m["entity"] == short(uid))

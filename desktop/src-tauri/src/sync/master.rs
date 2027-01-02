@@ -214,7 +214,9 @@ fn queue(
         ensure!(local.len()<=1 && docs.iter().all(|doc| local.iter().all(|id| doc.ends_with(&format!("_{id}")))), "Kimlik çakışması");
     }
     let root = format!("rooms/{h}");
-    let path = if kind == "room" {
+    let path = if kind == "room" && mesh_only() {
+        "local-only".to_owned()
+    } else if kind == "room" {
         root
     } else if let Some(uid) = users.first() {
         format!("{root}/members/{uid}")
@@ -255,10 +257,11 @@ pub fn delete(
     let mut c = hub.connect()?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // An IPC response may be lost after COMMIT. Return the original receipt.
+    let local_only = mesh_only() && kind == "room";
     if let Some(path) = tx
         .query_row(
-            "SELECT backup FROM sync_deletions WHERE room_hash=? AND entity_type=? AND entity_id=?",
-            params![h, kind, id],
+            "SELECT backup FROM sync_deletions WHERE room_hash=? AND entity_type=? AND entity_id=? AND (firebase_path='local-only')=?",
+            params![h, kind, id, local_only],
             |r| r.get::<_, String>(0),
         )
         .optional()?
@@ -285,7 +288,18 @@ pub fn delete(
     );
     let until = tx.query_row("SELECT mode,expires FROM rooms WHERE hash=?", [h],
         |row| Ok(deadline(&row.get::<_,String>(0)?, row.get(1)?)))?;
-    ensure!(until > now(), "Arşiv salt okunur");
+    if local_only {
+        ensure!(tx.query_row(
+            "SELECT mode='DRILL' AND creator=1 AND cursor=''
+             AND NOT EXISTS(SELECT 1 FROM events WHERE room=?1 AND source='CLOUD')
+             AND NOT EXISTS(SELECT 1 FROM event_mirrors WHERE room=?1)
+             AND NOT EXISTS(SELECT 1 FROM sync_deletions WHERE room_hash=?1)
+             FROM rooms WHERE hash=?1", [h], |row| row.get::<_,bool>(0)
+        )? && get(&tx,&format!("confirmed-{h}"))?.is_empty(),
+        "Yerel silme yalnızca bu bilgisayarda oluşturulan, Firebase ile eşitlenmemiş tatbikat odaları içindir.");
+    }
+    // Local drill cleanup is also available after expiry. Archive edits stay locked.
+    ensure!(local_only || until > now(), "Arşiv salt okunur");
     let mut ids = BTreeSet::from([id.to_owned()]);
     if kind == "member" {
         let mut q =
@@ -361,6 +375,14 @@ pub fn delete(
     tx.execute("DELETE FROM purge_targets", [])?;
     if whole {
         ensure!(tx.execute("DELETE FROM rooms WHERE hash=?", [h])? == 1);
+        if local_only {
+            // Purge triggers require a pending receipt. Finish it before any worker can see it.
+            ensure!(tx.execute(
+                "UPDATE sync_deletions SET status='synced',outcome='synced',changed_ms=?
+                 WHERE room_hash=? AND entity_type='room' AND firebase_path='local-only'",
+                params![ts,h],
+            )? == 1);
+        }
     }
     tx.commit()?;
     staged.0 = None;
@@ -375,7 +397,7 @@ pub fn summary(c: &Connection) -> Result<Value> {
         r.get(0)
     })?;
     let hashes = c
-        .prepare("SELECT DISTINCT room_hash FROM sync_deletions ORDER BY room_hash")?
+        .prepare("SELECT DISTINCT room_hash FROM sync_deletions WHERE firebase_path!='local-only' ORDER BY room_hash")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"pending":n,"failed":failed,"revision":rev,"uid":get(c,"cloudUid")?,"rooms":hashes}))

@@ -35,6 +35,35 @@ fn mesh_only_receipt_and_revocation() -> anyhow::Result<()> {
     let c=hub.connect()?;
     c.execute("UPDATE outbox SET retry=0 WHERE id=?",[job])?;
     assert_eq!(next(&c,&r,true)?.unwrap().2.data["sosId"],event.data["sosId"]);
+    let remove = |hash:&str, pass:&str, ok:bool|
+        akub_command::sync::master::delete(&hub,hash,"room",hash,pass,ok);
+    assert!(remove(&h,"2494",true).is_err());
+    let mut c=c;
+    let real=enter(&mut c,"AKUB-9876","REAL",true,"2494")?;
+    put(&c,"room","")?;
+    assert!(remove(&real,"2494",true).is_err());
+    assert!(remove(&h,"1111",true).is_err());
+    assert!(remove(&h,"2494",false).is_err());
+    put(&c,&format!("confirmed-{h}"),"1")?;
+    assert!(remove(&h,"2494",true).is_err());
+    put(&c,&format!("confirmed-{h}"),"")?;
+    let backup=remove(&h,"2494",true)?;
+    assert_eq!(backup,remove(&h,"2494",true)?);
+    let copy=rusqlite::Connection::open(&backup)?;
+    assert!(copy.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE room=?)",[&h],|r|r.get::<_,bool>(0))?);
+    drop(copy);
+    std::fs::remove_file(backup)?;
+    let expired=enter(&mut c,"AKUB-5555","DRILL",true,"2494")?;
+    put(&c,"room","")?;
+    c.execute("UPDATE rooms SET expires=1 WHERE hash=?",[&expired])?;
+    std::fs::remove_file(remove(&expired,"2494",true)?)?;
+    assert_eq!(akub_command::sync::master::summary(&c)?["rooms"],serde_json::json!([]));
+    assert!(c.query_row("SELECT EXISTS(SELECT 1 FROM rooms WHERE hash=?2)
+        AND NOT EXISTS(SELECT 1 FROM rooms WHERE hash=?1)
+        AND NOT EXISTS(SELECT 1 FROM events WHERE room=?1)
+        AND NOT EXISTS(SELECT 1 FROM outbox)
+        AND EXISTS(SELECT 1 FROM sync_deletions WHERE room_hash=?1 AND firebase_path='local-only' AND status='synced')",
+        [&h,&real],|r|r.get::<_,bool>(0))?);
     drop(c);
     std::fs::remove_file(file)?;
     Ok(())

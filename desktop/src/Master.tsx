@@ -7,6 +7,7 @@ import type { Call, Person, Snapshot } from "./model";
 import "./savedRooms.css";
 
 type Detail = {
+  localOnly?: boolean;
   type: "point" | "worksite" | "sector" | "member" | "room";
   id: string;
   label: string;
@@ -66,6 +67,7 @@ function Deletion({
     dialog.current?.showModal();
   }, []);
   const whole = target.type === "room";
+  const localOnly = whole && target.localOnly === true;
   const real = target.mode === "REAL";
   async function remove() {
     if (!confirmed || !passcode || busy) return;
@@ -73,7 +75,7 @@ function Deletion({
     fail("");
     try {
       const payload = { roomHash: target.hash, passcode, confirmed };
-      if (whole) await invoke("delete_saved_room", payload);
+      if (whole) await invoke("delete_saved_room", { ...payload, localOnly });
       else
         await invoke("delete_entity_and_queue_sync", {
           ...payload,
@@ -119,8 +121,9 @@ function Deletion({
         bu bilgisayardan silinecek.
       </p>
       <p className="red">
-        Firebase kayıtları da bağlantı ve yetki sağlandığında kalıcı olarak
-        silinecek. Bu işlem geri alınamaz.
+        {localOnly
+          ? "LoRa • Yalnızca bu bilgisayardan silinir. Firebase’e silme isteği gönderilmez. Bu oda kodu burada tekrar kullanılamaz."
+          : "Firebase kayıtları da bağlantı ve yetki sağlandığında kalıcı olarak silinecek. Bu işlem geri alınamaz."}
       </p>
       <label>
         Komuta şifresi
@@ -140,7 +143,9 @@ function Deletion({
           checked={confirmed}
           onChange={(e) => check(e.target.checked)}
         />{" "}
-        Yerel ve bulut kayıtlarının silinmesini onaylıyorum.
+        {localOnly
+          ? "Yalnızca yerel kayıtların silinmesini onaylıyorum."
+          : "Yerel ve bulut kayıtlarının silinmesini onaylıyorum."}
       </label>
       {error && (
         <p role="alert" className="red">

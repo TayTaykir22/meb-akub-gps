@@ -129,6 +129,7 @@ try {
           action,
           body,
           roomHash,
+          localOnly,
           confirmed,
           passcode,
           entityType,
@@ -184,6 +185,7 @@ try {
           return;
         }
         if (command === "delete_saved_room") {
+          window.localDelete = localOnly;
           window.deletions.push(roomHash);
           if (window.rejectDelete) throw "Yerel oda silinemedi.";
           const index = saved.findIndex((r) => r[2] === roomHash);
@@ -227,7 +229,7 @@ try {
                 queued: 0,
                 audit,
               })
-            : { rooms: structuredClone(saved) };
+            : { rooms: structuredClone(saved), transport: location.search === "?mesh" ? "LORA_MESH_ONLY" : "FIREBASE_ONLY" };
       },
     };
   });
@@ -237,6 +239,20 @@ try {
   const mode = page.getByLabel("Operasyon türü");
   const trash = page.locator(".delete-control button");
   const dialog = page.getByRole("dialog");
+  await page.goto("http://127.0.0.1:4281/?mesh");
+  await saved.selectOption("b".repeat(64));
+  assert.ok(await trash.isDisabled());
+  await saved.selectOption("d".repeat(64));
+  await trash.click();
+  await dialog.getByText(/Firebase’e silme isteği gönderilmez/).waitFor();
+  assert.equal(await dialog.getByText(/Yerel ve bulut/).count(),0);
+  await dialog.locator("input[type=password]").fill("2494");
+  await dialog.getByRole("checkbox").check();
+  await page.evaluate(() => { window.rejectDelete = false; });
+  await dialog.locator(".danger").click();
+  await page.getByText("Kayıtlı odalar (1)").waitFor();
+  assert.equal(await page.evaluate(() => window.localDelete),true);
+  await page.goto("http://127.0.0.1:4281/");
   await page.getByText("Kayıtlı odalar (2)").waitFor();
   assert.equal(await page.getByText("Saha hazırlık kontrolü").count(),1);
   assert.ok(await trash.isDisabled());
@@ -265,6 +281,7 @@ try {
   await pass.fill("2494");
   await dialog.getByText("Odayı Sil", { exact: true }).last().click();
   await dialog.getByText("Yerel oda silinemedi.").waitFor();
+  assert.equal(await page.evaluate(() => window.localDelete),false);
   await pass.fill("2494");
   assert.equal(await saved.inputValue(), "d".repeat(64));
   await page.evaluate(() => {

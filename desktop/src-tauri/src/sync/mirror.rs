@@ -210,7 +210,7 @@ impl Mirror<'_> {
     fn verify(&self, c: &Connection, h: &str) -> Result<V> {
         let jobs = c
             .prepare(&format!(
-                "{JOBS} WHERE room_hash=? ORDER BY (entity_type='room') DESC,id"
+                "{JOBS} AND room_hash=? ORDER BY (entity_type='room') DESC,id"
             ))?
             .query_map([h], job)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -388,9 +388,9 @@ fn job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     })
 }
 const JOBS: &str =
-    "SELECT id,room_hash,entity_type,entity_id,deleted_at_ms,targets FROM sync_deletions";
+    "SELECT id,room_hash,entity_type,entity_id,deleted_at_ms,targets FROM sync_deletions WHERE firebase_path!='local-only'";
 fn next_job(c: &Connection) -> Result<Option<Job>> {
-    Ok(c.query_row(&format!("{JOBS} WHERE status!='synced' AND next_retry_ms<=? ORDER BY (entity_type='room') DESC,next_retry_ms,id LIMIT 1"),[now()],job).optional()?)
+    Ok(c.query_row(&format!("{JOBS} AND status!='synced' AND next_retry_ms<=? ORDER BY (entity_type='room') DESC,next_retry_ms,id LIMIT 1"),[now()],job).optional()?)
 }
 fn finish(c: &Connection, j: &Job, result: Result<bool>) -> Result<()> {
     let t = now();

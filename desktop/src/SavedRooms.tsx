@@ -2,12 +2,13 @@ import { DeleteButton } from "./Master";
 import type { SavedRoom } from "./model";
 const labels = { DRILL: "Tatbikat", REAL: "Gerçek Operasyon" };
 type Props = {
+  localOnly: boolean;
   rooms: SavedRoom[];
   code: string;
   select: (code: string, mode: string) => void;
   onDeleted: (hash: string) => void;
 };
-export function SavedRooms({ rooms, code, select, onDeleted }: Props) {
+export function SavedRooms({ rooms, code, select, onDeleted, localOnly }: Props) {
   const saved = rooms.find((row) => row[0] === code);
   return (
     <div className="saved-rooms">
@@ -34,8 +35,9 @@ export function SavedRooms({ rooms, code, select, onDeleted }: Props) {
         </select>
         <span className="delete-control">
           <DeleteButton
-            disabled={!saved}
+            disabled={!saved || (localOnly && saved[1] === "REAL")}
             record={{
+              localOnly,
               type: "room",
               hash: saved?.[2] ?? "",
               id: saved?.[2] ?? "",
@@ -51,6 +53,9 @@ export function SavedRooms({ rooms, code, select, onDeleted }: Props) {
           />
         </span>
       </div>
+      {localOnly && saved?.[1] === "REAL" && (
+        <small>Gerçek operasyon odaları LoRa modunda silinemez.</small>
+      )}
     </div>
   );
 }

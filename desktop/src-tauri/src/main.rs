@@ -258,13 +258,17 @@ fn lock_transport(app:tauri::AppHandle,hub:tauri::State<'_,Hub>,mode:String,conf
 async fn delete_saved_room(
     hub: tauri::State<'_, Hub>,
     room_hash: String,
+    local_only: bool,
     passcode: String,
     confirmed: bool,
 ) -> Result<String, String> {
     let h = hub.inner().clone();
     perform(move || {
         ensure!(confirmed && passcode=="2494","Komuta onayı gerekli");
-        cloud::authorize(&h.connect()?,&room_hash,None)?;
+        ensure!(local_only == mesh_only(), "Bağlantı modu değişti. Silme kapsamını yeniden onaylayın.");
+        if !local_only {
+            cloud::authorize(&h.connect()?,&room_hash,None)?;
+        }
         master::delete(&h, &room_hash, "room", &room_hash, &passcode, confirmed)
     }).await
 }
